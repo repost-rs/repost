@@ -537,6 +537,12 @@ mod tests {
             Value::Null,
         );
         assert_eq!(
+            request(&router, Method::GET, "/api/earnings", &local, None)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+        );
+        assert_eq!(
             response_json(request(&router, Method::GET, "/api/me", old, None).await).await?,
             Value::Null,
         );
