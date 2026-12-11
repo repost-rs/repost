@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use url::{Host, Url};
@@ -94,7 +94,7 @@ impl Payroof {
     }
 
     pub async fn address(&self, reference: &str, chain: &str) -> Result<String> {
-        ensure!(supported_chain(chain), "unsupported Payroof chain");
+        ensure!(valid_chain(chain), "invalid Payroof chain");
         // URL path builders normalize standalone dot segments rather than sending them.
         ensure!(
             valid_reference(reference) && !matches!(reference, "." | ".."),
@@ -288,17 +288,15 @@ fn valid_address(address: &str) -> bool {
     })
 }
 
-fn supported_chain(chain: &str) -> bool {
-    matches!(
-        chain,
-        "eip155:1" | "eip155:8453" | "eip155:137" | "eip155:42161" | "eip155:56" | "eip155:31337"
-    )
+fn valid_chain(chain: &str) -> bool {
+    chain
+        .strip_prefix("eip155:")
+        .is_some_and(|number| decimal(number) && number != "0" && number.parse::<u64>().is_ok())
 }
 
 fn asset_chain(id: &str) -> Option<&str> {
     let (chain, asset) = id.split_once('/')?;
-    let number = chain.strip_prefix("eip155:")?;
-    if !decimal(number) || number == "0" || number.parse::<u64>().is_err() {
+    if !valid_chain(chain) {
         return None;
     }
     if let Some(contract) = asset.strip_prefix("erc20:") {
@@ -318,19 +316,16 @@ pub struct Asset {
     #[serde(default)]
     pub chain: String,
     pub decimals: u8,
-    #[serde(skip_serializing)]
-    pub usd_cents: u64,
 }
 
-/// Parse merchant pricing as a JSON array. A missing `chain` is inferred from `id`.
+/// Parse the operator's token catalog. A missing `chain` is inferred from `id`.
 pub fn assets(raw: &str) -> Result<Vec<Asset>> {
     let mut assets: Vec<Asset> =
         serde_json::from_str(raw).context("invalid Payroof assets JSON")?;
     let mut ids = HashSet::new();
     for (index, asset) in assets.iter_mut().enumerate() {
-        let chain = asset_chain(&asset.id)
-            .filter(|chain| supported_chain(chain))
-            .ok_or_else(|| anyhow!("invalid asset ID at index {index}"))?;
+        let chain =
+            asset_chain(&asset.id).ok_or_else(|| anyhow!("invalid asset ID at index {index}"))?;
         ensure!(
             asset.chain.is_empty() || asset.chain == chain,
             "asset chain mismatch at index {index}"
@@ -344,39 +339,12 @@ pub fn assets(raw: &str) -> Result<Vec<Asset>> {
             "invalid asset label at index {index}"
         );
         ensure!(
-            asset.decimals <= MAX_DECIMALS && asset.usd_cents > 0,
-            "invalid asset decimals or unit price at index {index}"
+            asset.decimals <= MAX_DECIMALS,
+            "invalid asset decimals at index {index}"
         );
         asset.chain = chain.to_owned();
     }
     Ok(assets)
-}
-
-impl Asset {
-    /// Convert USD cents to base units, rounding up so a quote never undercharges.
-    pub fn quote(&self, cents: u64) -> Result<u128> {
-        ensure!(
-            self.decimals <= MAX_DECIMALS && self.usd_cents > 0,
-            "invalid asset decimals or unit price"
-        );
-        let price = u128::from(self.usd_cents);
-        let mut units = u128::from(cents) / price;
-        let mut remainder = u128::from(cents) % price;
-        let overflow = || anyhow!("Payroof quote exceeds u128");
-        // Multiply one decimal place at a time, without overflowing an
-        // intermediate cents * 10^decimals when the final quote fits.
-        for _ in 0..self.decimals {
-            remainder *= 10; // remainder < price <= u64::MAX
-            units = units
-                .checked_mul(10)
-                .and_then(|units| units.checked_add(remainder / price))
-                .ok_or_else(overflow)?;
-            remainder %= price;
-        }
-        units
-            .checked_add(u128::from(remainder != 0))
-            .ok_or_else(overflow)
-    }
 }
 
 #[cfg(test)]
@@ -551,18 +519,12 @@ mod tests {
     }
 
     #[test]
-    fn assets_require_canonical_ids_and_consistent_pricing() {
+    fn assets_require_canonical_ids_and_valid_metadata() {
         assert!(assets("[]").unwrap().is_empty());
-        let mut row = json!({"id": "eip155:31337/slip44:60", "label": "ETH", "usd_cents": 300_001, "decimals": 18});
+        let mut row = json!({"id": "eip155:31337/slip44:60", "label": "ETH", "decimals": 18});
         let parse = |row: &serde_json::Value| assets(&json!([row]).to_string());
         let parsed = parse(&row).unwrap();
         assert_eq!(parsed[0].chain, "eip155:31337");
-        assert!(
-            serde_json::to_value(&parsed[0])
-                .unwrap()
-                .get("usd_cents")
-                .is_none()
-        );
         assert!(assets(&json!([row, row]).to_string()).is_err());
 
         for id in [
@@ -571,6 +533,7 @@ mod tests {
             "eip155:137/slip44:966",
             "eip155:42161/slip44:60",
             "eip155:56/slip44:714",
+            "eip155:10/slip44:60",
             "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
         ] {
             row["id"] = json!(id);
@@ -579,7 +542,7 @@ mod tests {
         for id in [
             "eip155:01/slip44:60",
             "eip155:1/slip44:060",
-            "eip155:10/slip44:60",
+            "eip155:0/slip44:60",
             "eip155:1/erc20:0xabc",
             "eip155:1/erc20:0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             "eip155:1/erc20:0x0000000000000000000000000000000000000000",
@@ -596,30 +559,6 @@ mod tests {
         row["decimals"] = json!(37);
         assert!(parse(&row).is_err());
         row["decimals"] = json!(18);
-        row["usd_cents"] = json!(0);
-        assert!(parse(&row).is_err());
-    }
-
-    #[test]
-    fn quotes_exactly_and_rounds_up_with_checked_output() {
-        let mut asset = Asset {
-            id: "eip155:1/slip44:60".into(),
-            label: "ETH".into(),
-            chain: "eip155:1".into(),
-            decimals: 18,
-            usd_cents: 300_000,
-        };
-        assert_eq!(asset.quote(0).unwrap(), 0);
-        assert_eq!(asset.quote(300).unwrap(), 1_000_000_000_000_000);
-        assert_eq!(asset.quote(1).unwrap(), 3_333_333_333_334);
-        asset.decimals = 0;
-        assert_eq!(asset.quote(1).unwrap(), 1);
-        asset.decimals = 36;
-        asset.usd_cents = u64::MAX;
-        assert_eq!(asset.quote(u64::MAX).unwrap(), 10_u128.pow(36));
-        asset.usd_cents = 1;
-        assert!(asset.quote(u64::MAX).is_err());
-        asset.usd_cents = 0;
-        assert!(asset.quote(1).is_err());
+        assert!(parse(&row).is_ok());
     }
 }

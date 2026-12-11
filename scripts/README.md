@@ -11,7 +11,7 @@ python3 scripts/smoke.py --repost-port 18082
 ```
 
 This builds the repository's Dockerfile and runs Payroof 0.4.0 and Foundry Anvil
-1.5.1 from pinned upstream images. The script deploys a six-decimal transfer
+1.10.1 from pinned upstream images. The script deploys a six-decimal transfer
 fixture on chain `31337`, starts Payroof in development mode, solves ALTCHA to
 create a watch-only project, and registers Repost's confirmed webhook. Repost
 shares Payroof's network namespace so it can use the allowed cleartext
@@ -21,10 +21,16 @@ ports are bound to host loopback.
 The smoke buys one paywalled post directly with native ETH and another using
 the ERC-20 fixture after an anonymous first touch on a repost. It then purchases
 a subscription and checks that the earlier referral is credited and a
-subscribers-only post unlocks. It checks exact base-unit quotes, no unlock before
+subscribers-only post unlocks. The catalog has no exchange rates; it checks
+author-set token amounts, rejects an unselected network and a stale quote,
+and verifies no unlock before
 confirmation, confirmed orders and buyer-only access, and exact author/referrer
-ledger entries. No fake Payroof, public-chain funds, or real credentials are
-used. This tests ledger accounting, not payout execution.
+ledger entries. It requests ETH and ERC-20 withdrawals, checks the effective
+minimums and fee split, then broadcasts real Anvil transfers from the funded
+test treasury account. It verifies the exact amounts reaching the recipient,
+records both hashes through the operator CLI, and checks that paid balances
+cannot be reserved again. It does not exercise a separate Payroof wallet
+sweep. No fake Payroof, public-chain funds, or real credentials are used.
 
 Compose output and runtime failure details are captured in `.agent-logs/repost-smoke-*.log`,
 outside the temporary config directory. The script

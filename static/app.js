@@ -16,6 +16,7 @@ const paths = {
   mark: "M4 9h13l-3-3m3 3-3 3m6 3H7l3-3m-3 3 3 3",
   repost: "m17 2 4 4-4 4M3 11V8a2 2 0 0 1 2-2h16M7 22l-4-4 4-4m14-1v3a2 2 0 0 1-2 2H3",
   lock: "M7 11V8a5 5 0 0 1 10 0v3M6 11h12a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2Zm6 4v2",
+  message: "M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l1.4-4.4A8.5 8.5 0 1 1 21 11.5Z",
   close: "m6 6 12 12M6 18 18 6",
   logout: "M10 17l5-5-5-5m5 5H3m10-9h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-6",
 };
@@ -26,21 +27,23 @@ let modalVersion = 0;
 let pollTimer;
 let toastTimer;
 let assets;
-let theme = "system";
-try {
-  const saved = localStorage.getItem("repost-theme");
-  if (saved === "light" || saved === "dark") theme = saved;
-} catch { /* Storage is optional. */ }
-applyTheme();
+let instance = {
+  name: "Repost",
+  tagline: "Good work travels.",
+  description: "Independent voices and work worth passing on.",
+  has_logo: false,
+};
+const pricing = window.RepostPricing;
+const mediaURL = window.RepostMedia.match;
+window.RepostAppearance.apply();
 
-const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const dates = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-const money = (cents) => dollars.format(cents / 100);
 const segment = (value) => encodeURIComponent(value);
 const profileURL = (handle) => `/u/${segment(handle)}`;
 const postURL = (slug) => `/${segment(slug)}`;
 const postAPI = (slug) => `/api/posts/${segment(slug)}`;
 const userAPI = (handle) => `/api/users/${segment(handle)}`;
+const offersSubscription = (account) => Boolean(account.subscription_amounts?.length);
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -111,16 +114,18 @@ function notify(message) {
   toastTimer = setTimeout(() => { toast.textContent = ""; }, 4200);
 }
 
-function applyTheme() {
-  if (theme === "system") delete document.documentElement.dataset.theme;
-  else document.documentElement.dataset.theme = theme;
-}
-
 function brand() {
   const anchor = link("/", "", "brand");
   const mark = element("span", "brand-mark");
-  mark.append(icon("mark"));
-  anchor.append(mark, element("span", "", "Repost"));
+  if (instance.has_logo) {
+    const logo = element("img", "instance-logo");
+    logo.src = "/static/instance-logo";
+    logo.alt = "";
+    mark.append(logo);
+  } else {
+    mark.append(icon("mark"));
+  }
+  anchor.append(mark, element("span", "brand-title", instance.name));
   return anchor;
 }
 
@@ -157,19 +162,28 @@ function renderChrome(route) {
   nav.setAttribute("aria-label", "Navigation");
   nav.append(...items);
   const account = group("sidebar-account", profile);
-  if (me) account.append(button("Sign out", signOut, { className: "button quiet", glyph: "logout" }));
-  sidebar.replaceChildren(brand(), nav, account);
+  if (me) {
+    account.prepend(element("span", "sidebar-account-label", "Your account"));
+    account.append(button("Sign out", signOut, { className: "button quiet", glyph: "logout" }));
+  }
+  sidebar.replaceChildren(brand(), group("sidebar-navigation", element("span", "nav-label", "Workspace"), nav), account);
   mobileHeader.replaceChildren(brand(), current(link("/?view=settings", "Settings", "button quiet", "settings"), route.page === "settings"));
   mobileNav.replaceChildren(...navLinks(route, true));
   const railCard = element("section", "rail-card");
   railCard.append(
-    element("div", "eyebrow", "Pass it on"),
-    element("h2", "", "Good work travels."),
-    element("p", "", "Follow independent voices, support the work you love, and earn when your repost leads to a sale."),
+    element("div", "eyebrow rail-kicker", "The reading room"),
+    element("h2", "", instance.tagline),
+    element("p", "", instance.description),
+    element("hr", "rail-divider"),
+    group("rail-feature", icon("following"), group("", element("strong", "", "Make it your feed"),
+      element("span", "hint", "Follow writers you want to read again."))),
+    group("rail-feature", icon("repost"), group("", element("strong", "", "Pass it on"),
+      element("span", "hint", "Share a good post with someone else."))),
     me ? link("/?view=compose", "Write a post", "button", "edit")
       : button("Create an account", () => auth("register"), { className: "button" }),
   );
-  rail.replaceChildren(railCard, element("div", "rail-footer muted", "Repost · Independent publishing"));
+  rail.replaceChildren(railCard, group("rail-footer", element("span", "", instance.name),
+    link("/?view=settings", "Appearance", "text-link")));
 }
 
 function getRoute() {
@@ -190,7 +204,7 @@ function getRoute() {
 }
 
 function navigate(url) {
-  if (url !== location.pathname + location.search) history.pushState(null, "", url);
+  if (url !== location.pathname + location.search + location.hash) history.pushState(null, "", url);
   closeModal();
   window.scrollTo(0, 0);
   main.focus({ preventScroll: true });
@@ -203,7 +217,7 @@ document.addEventListener("click", (event) => {
   const url = new URL(anchor.href);
   if (url.origin !== location.origin) return;
   event.preventDefault();
-  navigate(url.pathname + url.search);
+  navigate(url.pathname + url.search + url.hash);
 });
 
 window.addEventListener("popstate", () => {
@@ -242,8 +256,8 @@ async function render() {
       case "feed": page = await feed(route.following); break;
       case "profile": page = await profile(route.value); break;
       case "post": page = await postPage(route.value); break;
-      case "compose": page = compose(); break;
-      case "settings": page = settings(); break;
+      case "compose": page = await compose(); break;
+      case "settings": page = await settings(); break;
       case "earnings": page = await earnings(); break;
       default: page = ["Not found", heading("Not found"), empty("Nothing here", "That page doesn't exist.", link("/", "Go to Discover", "button"))];
     }
@@ -253,16 +267,23 @@ async function render() {
   }
   if (version !== renderVersion) return;
   const [title, ...nodes] = page;
-  document.title = `${title} · Repost`;
+  document.title = `${title} · ${instance.name}`;
   main.replaceChildren(...nodes);
   main.removeAttribute("aria-busy");
+  if (route.page === "post" && location.hash === "#comments") {
+    const discussion = document.querySelector("#comments");
+    discussion?.focus({ preventScroll: true });
+    discussion?.scrollIntoView({ block: "start" });
+  }
 }
 
 async function feed(following) {
   const header = heading(following ? "Following" : "Discover", "The feed", following
     ? "The latest from the people you follow."
-    : "Independent voices and work worth passing on.");
+    : instance.description);
   header.className = "hero";
+  header.firstElementChild.replaceWith(group("hero-topline", element("span", "eyebrow", following ? "Your reading list" : "The feed"),
+    element("span", "hero-index", following ? "02 / FOLLOWING" : "01 / DISCOVER")));
   const tabs = element("nav", "tabs");
   tabs.setAttribute("aria-label", "Feeds");
   tabs.append(current(link("/", "Discover", "tab"), !following), current(link("/?following=true", "Following", "tab"), following));
@@ -309,7 +330,7 @@ async function profile(handle) {
     toggle.setAttribute("aria-pressed", String(following));
     actions.append(toggle);
     if (subscribed) actions.append(element("span", "order-status", "Subscribed"));
-    else if (user.subscription_price > 0) actions.append(subscriptionButton(user.handle, user.subscription_price));
+    else if (offersSubscription(user)) actions.append(subscriptionButton(user.handle));
   }
   header.append(actions);
   return [`@${user.handle}`, header, element("h2", "section-heading", "Posts"),
@@ -320,7 +341,18 @@ async function profile(handle) {
 async function postPage(slug) {
   // Fetch the detail endpoint for the actual permalink, never while rendering a card.
   const post = await api(postAPI(slug));
-  return ["Post", link("/", "Discover", "button quiet back", "arrow"), element("h1", "visually-hidden", `Post by @${post.author}`), postCard(post, true, slug)];
+  const masthead = element("header", "post-heading");
+  masthead.append(link("/", "Back to Discover", "button quiet back", "arrow"),
+    element("span", "post-kicker eyebrow", "From the feed"));
+  const page = ["Post", masthead, postCard(post, true, slug)];
+  if (post.body != null) {
+    const panel = window.RepostComments.panel({ slug, me, acceptingComments: post.accepting_comments,
+      signIn: () => auth(), api, notify });
+    panel.id = "comments";
+    panel.tabIndex = -1;
+    page.push(panel);
+  }
+  return page;
 }
 
 function postList(posts) {
@@ -338,19 +370,30 @@ function postCard(post, detail = false, slug = post.slug) {
   if (!Number.isNaN(when.getTime())) date.dateTime = when.toISOString();
   const details = link(postURL(slug), "", "date");
   details.append(date);
-  article.append(group("byline", avatar(post.author), group("byline-text", handleLink(post.author), details)));
+  if (detail) {
+    const title = element("h1", "post-title", "Post by ");
+    title.append(handleLink(post.author));
+    article.append(group("byline", avatar(post.author, true), group("byline-text", title, date)));
+  } else {
+    article.append(group("byline", avatar(post.author), group("byline-text", handleLink(post.author), details)));
+  }
   if (post.body == null) {
-    const lock = element("section", "locked");
+    const lock = element("section", "locked paywall");
     const title = element("h2");
     title.append(icon("lock"), element("span", "", post.subscribers_only ? "For subscribers only" : "This post is locked"));
     const actions = group("actions");
-    const canUnlock = !post.subscribers_only && post.price > 0;
-    if (canUnlock) actions.append(button(`Unlock for ${money(post.price)}`, () => void checkout("post", slug, post.price), { className: "button primary" }));
-    if (post.subscription_price > 0) actions.append(subscriptionButton(post.author, post.subscription_price, !canUnlock));
-    lock.append(title, element("p", "", actions.childElementCount === 2
+    const canUnlock = !post.subscribers_only && Boolean(post.payment_amounts?.length);
+    if (canUnlock) actions.append(button("Unlock post", () => void checkout("post", slug), { className: "button primary" }));
+    if (offersSubscription(post)) actions.append(subscriptionButton(post.author, !canUnlock));
+    const preview = group("paywall-preview", ...Array.from({ length: 3 }, () => element("span", "paywall-line")));
+    preview.setAttribute("aria-hidden", "true");
+    const inner = group("paywall-inner", element("span", "paywall-eyebrow eyebrow", "Support this writer"), title,
+      element("p", "paywall-copy", actions.childElementCount === 2
       ? "Unlock just this post, or subscribe for access to this writer’s paid work."
       : canUnlock ? "Unlock this post to read the full text."
-        : post.subscription_price > 0 ? "Subscribe to read this writer’s paid work." : "This post is not available to read."), actions);
+        : offersSubscription(post) ? "Subscribe to read this writer’s paid work." : "This post is not available to read."), actions);
+    if (actions.childElementCount) inner.append(element("p", "paywall-note", "Review the price and network before paying."));
+    lock.append(preview, inner);
     article.append(lock);
   } else {
     article.append(...postBody(post.body));
@@ -372,40 +415,30 @@ function postCard(post, detail = false, slug = post.slug) {
   }, { className: "button quiet", glyph: "repost" });
   const actions = group("post-actions");
   if (!detail) actions.append(link(postURL(slug), "Open post", "button quiet"));
+  if (!detail && post.body != null && (post.accepting_comments || post.comment_count)) {
+    const label = post.comment_count === 1 ? "1 comment" : post.comment_count ? `${post.comment_count} comments` : "Discuss";
+    actions.append(link(`${postURL(slug)}#comments`, label, "button quiet", "message"));
+  }
   if (me?.handle !== post.author) actions.append(repost);
+  else if (detail) {
+    if (!post.subscribers_only) actions.append(button("Edit prices", () => void editPostPrices(post, slug), { className: "button quiet", glyph: "edit" }));
+    const toggle = button(post.comments_enabled ? "Close comments" : "Allow comments", () => {
+      void withButton(toggle, async () => {
+        const next = await api(`${postAPI(slug)}/comments/settings`, "PUT", { enabled: !post.comments_enabled });
+        notify(next.accepting_comments ? "Comments are open." : next.enabled
+          ? "Comments are allowed on this post, but disabled for your account."
+          : "Comments are closed. Existing comments remain visible.");
+        if (article.isConnected) void render();
+      });
+    }, { className: "button quiet", glyph: "message" });
+    actions.append(toggle);
+  }
   actions.append(share);
   article.append(actions);
   return article;
 }
 
-function mediaURL(url) {
-  if (url.protocol !== "https:" || url.username || url.password || url.port) return;
-  const host = url.hostname;
-  let videoId;
-  if (host === "youtu.be") videoId = /^\/([A-Za-z0-9_-]{11})\/?$/.exec(url.pathname)?.[1];
-  if (["youtube.com", "www.youtube.com", "m.youtube.com"].includes(host)) {
-    videoId = url.pathname === "/watch" ? url.searchParams.get("v")
-      : /^\/(?:shorts|embed)\/([A-Za-z0-9_-]{11})\/?$/.exec(url.pathname)?.[1];
-  }
-  if (videoId && /^[A-Za-z0-9_-]{11}$/.test(videoId)) {
-    return { type: "iframe", url: `https://www.youtube-nocookie.com/embed/${videoId}`, title: "YouTube video" };
-  }
-  if (["vimeo.com", "www.vimeo.com", "player.vimeo.com"].includes(host)) {
-    const id = /^\/(?:video\/)?(\d+)\/?$/.exec(url.pathname)?.[1];
-    if (id) return { type: "iframe", url: `https://player.vimeo.com/video/${id}`, title: "Vimeo video" };
-  }
-  if (host === "i.imgur.com" && /^\/[A-Za-z0-9]+\.(?:png|jpe?g|gif|webp|avif)$/i.test(url.pathname)) {
-    return { type: "img", url: url.href };
-  }
-  if (host === "images.unsplash.com" && /^\/photo-[A-Za-z0-9-]+$/.test(url.pathname)) {
-    return { type: "img", url: url.href };
-  }
-  if (host === "i.imgur.com" && /^\/[A-Za-z0-9]+\.(?:mp4|webm)$/i.test(url.pathname)) {
-    return { type: "video", url: url.href };
-  }
-}
-
-function postBody(body) {
+function postBody(body, { embeds = true } = {}) {
   const prose = element("div", "post-text");
   const media = group("post-media");
   const embedded = new Set();
@@ -422,28 +455,10 @@ function postBody(body) {
     anchor.rel = "noopener noreferrer nofollow ugc";
     prose.append(anchor);
     cursor = match.index + raw.length;
-    const embed = mediaURL(url);
+    const embed = embeds ? mediaURL(url) : null;
     if (!embed || embedded.has(embed.url) || embedded.size >= 3) continue;
     embedded.add(embed.url);
-    const node = element(embed.type, "embed");
-    if (embed.type === "iframe") {
-      node.title = embed.title;
-      node.loading = "lazy";
-      node.referrerPolicy = "strict-origin-when-cross-origin";
-      node.setAttribute("sandbox", "allow-scripts allow-same-origin allow-presentation");
-      node.allow = "fullscreen; encrypted-media; picture-in-picture";
-      node.allowFullscreen = true;
-    } else if (embed.type === "img") {
-      node.alt = "Image attached to post";
-      node.loading = "lazy";
-      node.referrerPolicy = "no-referrer";
-    } else {
-      node.controls = true;
-      node.playsInline = true;
-      node.preload = "none";
-    }
-    node.src = embed.url;
-    media.append(node);
+    media.append(window.RepostMedia.render(embed, url.href));
   }
   prose.append(body.slice(cursor));
   return embedded.size ? [prose, media] : [prose];
@@ -453,6 +468,14 @@ function field(label, control, hint) {
   const wrapper = element("label", "field");
   wrapper.append(element("span", "", label), control);
   if (hint) wrapper.append(element("span", "hint", hint));
+  return wrapper;
+}
+
+function checkbox(name, checked, label, hint = "") {
+  const wrapper = element("label", "toggle-field");
+  const control = input("checkbox", name);
+  control.checked = checked;
+  wrapper.append(control, group("toggle-copy", element("strong", "", label), element("span", "hint", hint)));
   return wrapper;
 }
 
@@ -482,18 +505,11 @@ function select(name, choices) {
   return control;
 }
 
-function cents(value) {
+function hundredths(value, label) {
   const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(value.trim());
   const result = match && (Number(match[1]) * 100 + Number((match[2] || "").padEnd(2, "0")));
-  if (!match || !Number.isSafeInteger(result)) throw new Error("Enter a dollar amount with up to two decimal places, such as 2.50.");
+  if (!match || !Number.isSafeInteger(result)) throw new Error(`Enter ${label} with up to two decimal places.`);
   return result;
-}
-
-function priceInput(name, current = 0) {
-  const control = input("text", name, (current / 100).toFixed(2));
-  control.inputMode = "decimal";
-  control.required = true;
-  return control;
 }
 
 function makeForm(label, fields, onSubmit, className = "form") {
@@ -522,85 +538,151 @@ async function withButton(control, run) {
   finally { control.disabled = false; }
 }
 
-function compose() {
-  const header = heading("Write a post", "Compose", "Choose who can read your work.", true);
+function selectedChains(account, catalog) {
+  const supported = new Set(catalog.map((asset) => asset.chain));
+  return account.payment_chains.filter((chain) => supported.has(chain));
+}
+
+async function compose() {
+  const header = heading("Write a post", "Compose", "Start with an idea. Add media or choose who can read it when you’re ready.", true);
   if (!me) return ["Compose", header, gate("Sign in to publish", "Create an account or sign in to share something new.")];
-  const body = textarea("body", "", "compose-body");
-  body.required = true;
-  body.placeholder = "What’s worth passing on?";
-  const hasSubscription = me.subscription_price > 0;
-  const choices = [["free", "Free"], ["paid", "Individually priced"]];
+  const account = me;
+  const editor = window.RepostEditor.create({ handle: account.handle, renderBody: postBody, mediaURL, maxLength: 4_000 });
+  const catalog = await loadAssets().catch(() => []);
+  const chains = selectedChains(account, catalog);
+  const hasSubscription = offersSubscription(account);
+  const canPrice = Boolean(account.payout_address && chains.length);
+  const choices = [["free", "Public · free"]];
   if (hasSubscription) choices.push(["subscribers", "Subscribers only"]);
+  if (canPrice) choices.push(["paid", "Paid unlock"]);
   const access = select("access", choices);
-  const price = priceInput("price");
-  const priceField = field("Price (USD)", price, "Readers can buy this post on its own.");
-  const updatePrice = () => {
-    priceField.hidden = price.disabled = access.value !== "paid";
-  };
+  const amount = pricing.amounts(catalog, [], { legend: "Unlock prices", description: "Enter prices in the tokens readers can use for this post. Blank tokens won’t be offered." });
+  amount.setChains(chains);
+  const priceField = group("post-price-area", amount.node);
+  const updatePrice = () => { priceField.hidden = access.value !== "paid"; };
   access.addEventListener("change", updatePrice);
   updatePrice();
+  const publishing = group("settings-section",
+    element("h2", "", "Publishing"),
+    field("Who can read this?", access, "Active subscribers can read your paid posts."),
+    checkbox("comments_enabled", true, "Allow comments on this post", account.comments_enabled
+      ? "Readers with access can join the discussion." : "Comments are paused for all of your posts in Settings."),
+    !canPrice ? group("hint", "To sell individual posts, ", link("/?view=settings", "set up payments", "text-link"), ".") : "",
+    priceField);
   const form = makeForm("Publish post", [
-    field("Post", body, "Plain text only. Links to supported media can include a preview."),
-    field("Who can read this?", access, hasSubscription ? "Active subscribers can also read individually priced posts." : "Set a subscription price in Settings to publish subscriber-only posts."),
-    priceField,
+    editor.node, publishing,
   ], async (data) => {
     const text = data.get("body").trim();
     if (!text) throw new Error("Write something before publishing.");
     const selected = data.get("access");
-    const charge = selected === "paid" ? cents(data.get("price")) : 0;
-    if (selected === "paid" && !charge) throw new Error("Enter a price above $0.00 or choose Free.");
-    const post = await api("/api/posts", "POST", { body: text, price: charge, subscribers_only: selected === "subscribers" });
+    const payment_amounts = selected === "paid" ? amount.value() : [];
+    if (selected === "paid" && !payment_amounts.length) throw new Error("Set a price in at least one token.");
+    const post = await api("/api/posts", "POST", { body: text, payment_amounts,
+      subscribers_only: selected === "subscribers", comments_enabled: data.has("comments_enabled") });
+    editor.clear();
     notify("Post published.");
     navigate(postURL(post.slug));
   }, "form page-form");
   return ["Compose", header, form];
 }
 
-function settings() {
-  const header = heading("Settings", "Account", "Manage your profile, subscriptions, and payouts.", true);
-  const selector = select("theme", [["system", "Use device theme"], ["light", "Light"], ["dark", "Dark"]]);
-  selector.value = theme;
-  selector.addEventListener("change", () => {
-    theme = selector.value;
-    applyTheme();
-    try { localStorage.setItem("repost-theme", theme); } catch { /* Storage is optional. */ }
-  });
-  const appearance = group("form page-form", field("Appearance", selector));
+async function settings() {
+  const header = heading("Settings", "Account", "Make Repost yours. Manage your appearance, profile and how you get paid.", true);
+  const appearance = group("page-form", window.RepostAppearance.panel());
   if (!me) return ["Settings", header, appearance, gate("Sign in to edit your profile", "Appearance is saved on this device.")];
-  const commission = input("text", "commission", (me.commission_bps / 100).toFixed(2));
+  const account = me;
+  const [catalog, withdrawalPolicies] = await Promise.all([
+    loadAssets().catch(() => []), api("/api/withdrawal-policies").catch(() => []),
+  ]);
+  const commission = input("text", "commission", (account.commission_bps / 100).toFixed(2));
   commission.inputMode = "decimal";
   commission.required = true;
-  const payout = input("text", "payout_address", me.payout_address || "");
+  const payout = input("text", "payout_address", account.payout_address || "");
   payout.spellcheck = false;
   payout.autocapitalize = "off";
-  const form = makeForm("Save settings", [
-    field("Bio", textarea("bio", me.bio)),
-    field("30-day subscription price (USD)", priceInput("subscription_price", me.subscription_price), "Set $0.00 to turn subscriptions off."),
-    field("Repost commission (%)", commission, "The percentage of an attributed sale that goes to the referrer."),
-    field("Payout address", payout, "Use an address compatible with the assets you intend to receive."),
+  const network = pricing.networks(catalog, selectedChains(account, catalog));
+  const prices = pricing.amounts(catalog, account.subscription_amounts, {
+    legend: "30-day subscription prices",
+    description: "Set a price in each token you want to offer. Leave all blank to turn subscriptions off.",
+  });
+  prices.setChains(network.value());
+  network.onChange(() => prices.setChains(network.value()));
+  const withdrawalAssets = catalog.filter((asset) => withdrawalPolicies.some((policy) => policy.asset === asset.id));
+  const withdrawalMinimums = pricing.amounts(withdrawalAssets, account.withdrawal_minimums ?? [], {
+    legend: "Personal withdrawal minimums",
+    description: "Optional. Set a higher minimum in each token, or leave it blank to use the platform minimum.",
+  });
+  const form = makeForm("Save account settings", [
+    group("settings-section", element("h2", "", "Public profile"), field("Bio", textarea("bio", account.bio))),
+    group("settings-section", element("h2", "", "Discussion"),
+      checkbox("comments_enabled", account.comments_enabled, "Allow new comments across all my posts",
+        "Turn off to pause discussions without deleting comments. Individual posts can still be closed separately.")),
+    group("settings-section", element("h2", "", "Payments"),
+      field("Payout address", payout, "Use an EVM wallet you control on the networks you select."),
+      network.node, prices.node,
+      field("Repost commission (%)", commission, "Share 1–50% of an attributed sale with the referrer.")),
+    withdrawalAssets.length ? group("settings-section", element("h2", "", "Withdrawals"), withdrawalMinimums.node) : "",
   ], async (data) => {
-    const bps = cents(data.get("commission"));
-    if (bps > 10000) throw new Error("Enter a commission between 0% and 100%.");
+    const bps = hundredths(data.get("commission"), "a percentage");
+    if (bps < 100 || bps > 5000) throw new Error("Enter a commission between 1% and 50%.");
     const changes = {
       bio: data.get("bio").trim(),
-      subscription_price: cents(data.get("subscription_price")),
+      comments_enabled: data.has("comments_enabled"),
       commission_bps: bps,
       payout_address: data.get("payout_address").trim(),
     };
-    const previous = me;
+    if (catalog.length) {
+      changes.payment_chains = network.value();
+      changes.subscription_amounts = prices.value();
+    }
+    if (withdrawalAssets.length) changes.withdrawal_minimums = withdrawalMinimums.value();
     const result = await api("/api/settings", "PUT", changes);
-    if (me === previous) me = result?.handle ? result : { ...previous, ...changes };
+    if (me === account && result?.handle) me = result;
     notify("Settings saved.");
+    if (form.isConnected) void render();
   }, "form page-form");
   return ["Settings", header, appearance, form,
     group("page-form actions", link("/?view=earnings", "Earnings", "button", "wallet"), button("Sign out", signOut, { glyph: "logout" }))];
 }
 
+async function editPostPrices(post, slug) {
+  const version = showModal("Post prices", element("p", "muted", "Loading your payment networks…"));
+  try {
+    const catalog = await loadAssets();
+    if (!dialog.open || version !== modalVersion) return;
+    const chains = selectedChains(me, catalog);
+    if (!me.payout_address || !chains.length) {
+      showModal("Post prices", element("p", "muted", "Choose a payout address and at least one accepted network in Settings."),
+        link("/?view=settings", "Open settings", "button primary"));
+      return;
+    }
+    const prices = pricing.amounts(catalog, post.payment_amounts, {
+      legend: "Unlock prices", description: "Saving replaces any previous prices. Leave every token blank to make this post free.",
+    });
+    prices.setChains(chains);
+    const form = makeForm("Save post prices", [prices.node], async () => {
+      await api(`${postAPI(slug)}/pricing`, "PUT", { payment_amounts: prices.value() });
+      if (dialog.open && currentVersion === modalVersion) closeModal();
+      notify("Post prices saved.");
+      void render();
+    });
+    const currentVersion = showModal("Post prices", form);
+  } catch (error) {
+    if (dialog.open && version === modalVersion) showModal("Post prices unavailable", element("p", "form-error", error.message));
+  }
+}
+
 async function earnings() {
-  const header = heading("Earnings", "Your activity", "See what you’ve earned as an author or referrer.", true);
+  const header = heading("Earnings", "Your activity", "Review your earnings, request a payout, and track withdrawals.", true);
   if (!me) return ["Earnings", header, gate("Sign in to see earnings", "Your earnings and payout details are private.")];
-  const [rows, paymentAssets] = await Promise.all([api("/api/earnings"), loadAssets().catch(() => [])]);
-  if (!rows.length) return ["Earnings", header, empty("No earnings yet", "Completed sales that credit you will appear here.")];
+  const [rows, paymentAssets, withdrawalData] = await Promise.all([
+    api("/api/earnings"), loadAssets().catch(() => []), api("/api/withdrawals"),
+  ]);
+  const balance = group("page-form", window.RepostWithdrawals.panel({
+    data: withdrawalData, catalog: paymentAssets, formatAmount: assetAmount, api, notify,
+    showModal, closeModal, refresh: render,
+  }));
+  if (!rows.length) return ["Earnings", header, balance, empty("No earnings yet", "Completed sales that credit you will appear here.")];
   const list = element("ul", "earnings-list");
   for (const row of rows) {
     const item = element("li", "earning");
@@ -611,7 +693,7 @@ async function earnings() {
     );
     list.append(item);
   }
-  return ["Earnings", header, list];
+  return ["Earnings", header, balance, element("h2", "section-heading", "Sales activity"), list];
 }
 
 function showModal(title, ...nodes) {
@@ -690,8 +772,8 @@ function shareLink(slug) {
   group("form", field("Share link", control), group("actions", button("Copy link", () => void copy(url), { className: "button primary" }))));
 }
 
-function subscriptionButton(handle, price, primary = true) {
-  return button(`Subscribe for ${money(price)}`, () => void checkout("subscription", handle, price), { className: primary ? "button primary" : "button" });
+function subscriptionButton(handle, primary = true) {
+  return button("Subscribe · 30 days", () => void checkout("subscription", handle), { className: primary ? "button primary" : "button" });
 }
 
 async function loadAssets() {
@@ -711,25 +793,39 @@ function assetAmount(amount, id, paymentAssets) {
   return { value, label: `${value} ${asset.label}` };
 }
 
-async function checkout(kind, target, price) {
-  if (!me) return auth("login", () => void checkout(kind, target, price));
-  const version = showModal("Checkout", element("p", "muted", "Loading payment assets…"));
+async function checkout(kind, target) {
+  if (!me) return auth("login", () => void checkout(kind, target));
+  const title = kind === "post" ? "Unlock post" : "Subscribe";
+  const version = showModal(title, element("p", "muted", "Checking available payment options…"));
   try {
-    await loadAssets();
+    const query = new URLSearchParams({ kind, target });
+    const choices = await api(`/api/checkout/options?${query}`);
     if (!dialog.open || version !== modalVersion) return;
-    if (!assets.length) {
-      showModal("Checkout", element("p", "muted", "No payment assets are available right now."));
+    if (!choices.length) {
+      showModal(title, element("p", "muted", "This author doesn’t have an available payment option for this purchase right now."));
       return;
     }
-    const asset = select("asset", assets.map((entry) => [entry.id, `${entry.label} · ${entry.chain}`]));
-    const form = makeForm("Get payment details", [field("Payment asset and network", asset)], async (data) => {
-      const order = await api("/api/checkout", "POST", { kind, target, asset: data.get("asset") });
+    const options = element("fieldset", "checkout-options");
+    options.append(element("legend", "", "Choose a payment option"));
+    for (const [index, quote] of choices.entries()) {
+      const radio = input("radio", "asset", quote.id);
+      radio.checked = index === 0;
+      const row = element("label", "checkout-option");
+      row.append(radio, group("checkout-option-text",
+        element("strong", "", assetAmount(quote.amount, quote.id, choices).label),
+        element("span", "hint", pricing.chainName(quote.chain))));
+      options.append(row);
+    }
+    const form = makeForm("Get payment details", [options], async (data) => {
+      const quote = choices.find((entry) => entry.id === data.get("asset"));
+      if (!quote) throw new Error("Select a token and network.");
+      const order = await api("/api/checkout", "POST", { kind, target, asset: quote.id, expected_amount: quote.amount });
       if (!dialog.open || formVersion !== modalVersion) return;
-      payment(order);
+      payment(order, choices);
     });
-    const formVersion = showModal("Checkout", element("p", "", kind === "post"
-      ? `Unlock this post for ${money(price)}.`
-      : `Subscribe to @${target} for 30 days for ${money(price)}.`), form);
+    const formVersion = showModal(title, element("p", "", kind === "post"
+      ? "Make a one-time payment to read this post."
+      : `Read @${target}’s paid posts for 30 days. No automatic renewal.`), form);
   } catch (error) {
     if (dialog.open && version === modalVersion) showModal("Checkout unavailable", element("p", "form-error", error.message));
   }
@@ -741,7 +837,7 @@ function expiryDate(value) {
   return value == null || Number.isNaN(date.getTime()) ? null : date;
 }
 
-function payment(order) {
+function payment(order, paymentAssets) {
   const pill = element("span", "order-status");
   pill.setAttribute("role", "status");
   const details = element("dl", "order-details");
@@ -752,7 +848,7 @@ function payment(order) {
     entries.set(key, value);
   }
   const copyAddress = button("Copy address", () => void copy(order.address), { className: "button primary" });
-  const copyAmount = button("Copy amount", () => void copy(assetAmount(order.amount, order.asset, assets).value));
+  const copyAmount = button("Copy amount", () => void copy(assetAmount(order.amount, order.asset, paymentAssets).value));
   const actionRow = group("actions", copyAddress, copyAmount);
   const result = element("div", "order-confirmation");
   const guidance = element("p", "muted", "Send only the selected asset on the network shown. This screen checks for payment automatically.");
@@ -768,8 +864,8 @@ function payment(order) {
     const done = success.has(status);
     const stopped = terminal.has(status);
     pill.textContent = status;
-    entries.get("chain").textContent = order.chain;
-    entries.get("amount").textContent = assetAmount(order.amount, order.asset, assets).label;
+    entries.get("chain").textContent = pricing.chainName(order.chain);
+    entries.get("amount").textContent = assetAmount(order.amount, order.asset, paymentAssets).label;
     entries.get("address").textContent = order.address || "Preparing payment address…";
     entries.get("expires_at").textContent = expires ? dates.format(expires) : "Not specified";
     entries.get("id").textContent = order.id;
@@ -809,8 +905,19 @@ function payment(order) {
 }
 
 async function start() {
-  try { me = await api("/api/me"); }
-  catch (error) { notify(error.message); }
+  const [account, site] = await Promise.allSettled([api("/api/me"), api("/api/instance")]);
+  if (account.status === "fulfilled") me = account.value;
+  else notify(account.reason.message);
+  if (site.status === "fulfilled" && site.value?.name) {
+    instance = { ...instance, ...site.value };
+    window.RepostAppearance.configure(instance);
+    document.querySelector('meta[name="description"]')?.setAttribute("content", instance.description);
+    if (instance.has_logo) {
+      const favicon = document.querySelector('link[rel="icon"]');
+      favicon?.setAttribute("href", "/static/instance-logo");
+      favicon?.removeAttribute("type");
+    }
+  }
   await render();
 }
 

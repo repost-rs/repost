@@ -1,12 +1,13 @@
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
+use crate::pricing::{self, PaymentAmount};
 use crate::{App, Command, Error, Result, identity, now, payroof::Event, token, touch};
 
 const QUOTE_LIFETIME: i64 = 3600;
@@ -17,6 +18,94 @@ pub(crate) struct Checkout {
     kind: String,
     target: String,
     asset: String,
+    expected_amount: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CheckoutTarget {
+    kind: String,
+    target: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct QuotedAsset {
+    #[serde(flatten)]
+    asset: crate::Asset,
+    amount: String,
+}
+
+struct Offer {
+    author: i64,
+    post: Option<i64>,
+    bps: u16,
+    payout_address: Option<String>,
+    link_owner: Option<i64>,
+    chains: Vec<String>,
+    amounts: Vec<PaymentAmount>,
+}
+
+fn offer(db: &Connection, kind: &str, target: &str) -> Result<Offer> {
+    let sql = match kind {
+        "post" => "SELECT u.id,p.id,u.commission_bps,u.payout_address,l.owner_id,u.payment_chains,p.payment_amounts
+                   FROM links l JOIN posts p ON p.id=l.post_id JOIN users u ON u.id=p.author_id WHERE l.slug=?",
+        "subscription" => "SELECT id,NULL,commission_bps,payout_address,NULL,payment_chains,subscription_amounts
+                           FROM users WHERE handle=?",
+        _ => return Err(Error::bad("Unknown checkout type.")),
+    };
+    let (mut result, chains, amounts) = db
+        .query_row(sql, [target], |r| {
+            Ok((
+                Offer {
+                    author: r.get(0)?,
+                    post: r.get(1)?,
+                    bps: r.get(2)?,
+                    payout_address: r.get(3)?,
+                    link_owner: r.get(4)?,
+                    chains: Vec::new(),
+                    amounts: Vec::new(),
+                },
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })
+        .optional()?
+        .ok_or_else(Error::not_found)?;
+    result.chains = pricing::decode_chains(&chains)?;
+    result.amounts = pricing::decode_amounts(&amounts)?;
+    Ok(result)
+}
+
+impl Offer {
+    fn quote(&self, asset: &crate::Asset) -> Option<String> {
+        pricing::quote(asset, &self.chains, &self.amounts)
+    }
+}
+
+pub(crate) async fn options(
+    State(app): State<App>,
+    Query(req): Query<CheckoutTarget>,
+) -> Result<Json<Vec<QuotedAsset>>> {
+    let db = app.db.lock().map_err(|_| Error::internal())?;
+    let request = offer(&db, &req.kind, &req.target)?;
+    if app.payroof.is_none()
+        || !request
+            .payout_address
+            .as_deref()
+            .is_some_and(crate::valid_address)
+    {
+        return Ok(Json(Vec::new()));
+    }
+    Ok(Json(
+        app.assets
+            .iter()
+            .filter_map(|asset| {
+                request.quote(asset).map(|amount| QuotedAsset {
+                    asset: asset.clone(),
+                    amount,
+                })
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Serialize)]
@@ -76,24 +165,28 @@ pub(crate) async fn checkout(
         let tx = db.transaction()?;
         let who = identity(&tx, &headers)?;
         let buyer = who.require()?;
-        let (author, post, cents, bps, author_address, link_owner) = match req.kind.as_str() {
-            "post" => tx.query_row(
-                "SELECT u.id,p.id,p.price,u.commission_bps,u.payout_address,l.owner_id
-                 FROM links l JOIN posts p ON p.id=l.post_id JOIN users u ON u.id=p.author_id WHERE l.slug=?",
-                [&req.target],
-                |r| Ok((r.get::<_, i64>(0)?, Some(r.get::<_, i64>(1)?), r.get::<_, u64>(2)?,
-                    r.get::<_, u64>(3)?, r.get::<_, Option<String>>(4)?, Some(r.get::<_, i64>(5)?))),
-            ).optional()?.ok_or_else(Error::not_found)?,
-            "subscription" => tx.query_row(
-                "SELECT id,subscription_price,commission_bps,payout_address FROM users WHERE handle=?",
-                [&req.target],
-                |r| Ok((r.get(0)?, None, r.get(1)?, r.get(2)?, r.get(3)?, None)),
-            ).optional()?.ok_or_else(Error::not_found)?,
-            _ => return Err(Error::bad("Unknown checkout type.")),
-        };
-        if buyer == author || cents == 0 {
+        let offer = offer(&tx, &req.kind, &req.target)?;
+        let (author, post, bps, link_owner) =
+            (offer.author, offer.post, offer.bps, offer.link_owner);
+        if buyer == author || offer.amounts.is_empty() {
             return Err(Error::bad("This content does not require this payment."));
         }
+        let amount = offer.quote(asset).ok_or_else(|| {
+            Error::bad("This author does not offer this purchase in that token or network.")
+        })?;
+        if req
+            .expected_amount
+            .as_ref()
+            .is_some_and(|expected| expected != &amount)
+        {
+            return Err(Error::conflict(
+                "This price changed. Close checkout and open it again for the current price.",
+            ));
+        }
+        let author_address = offer
+            .payout_address
+            .filter(|a| crate::valid_address(a))
+            .ok_or_else(|| Error::conflict("This author has not configured a payout address."))?;
         let stamp = now();
         let subscription: Option<i64> = tx
             .query_row(
@@ -119,15 +212,15 @@ pub(crate) async fn checkout(
         let existing: Option<String> = tx
             .query_row(
                 "SELECT id FROM orders WHERE buyer_id=? AND author_id=? AND kind=? AND post_id IS ?
-             AND asset=? AND status='pending' AND expires_at>? ORDER BY created_at DESC LIMIT 1",
-                params![buyer, author, req.kind, post, asset.id, stamp],
+             AND asset=? AND amount=? AND status='pending' AND expires_at>? ORDER BY created_at DESC LIMIT 1",
+                params![buyer, author, req.kind, post, asset.id, amount, stamp],
                 |r| r.get(0),
             )
             .optional()?;
         let id = if let Some(id) = existing {
             id
         } else {
-            let recent: u64 = tx.query_row(
+            let recent: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM orders WHERE buyer_id=? AND created_at>?",
                 params![buyer, stamp - QUOTE_LIFETIME],
                 |r| r.get(0),
@@ -138,11 +231,6 @@ pub(crate) async fn checkout(
                     "Too many payment requests. Try again later.",
                 ));
             }
-            let author_address = author_address
-                .filter(|a| crate::valid_address(a))
-                .ok_or_else(|| {
-                    Error::conflict("This author has not configured a payout address.")
-                })?;
             let (scope, target) = post.map_or(("author", author), |p| ("post", p));
             let referrer: Option<(i64, Option<String>)> =
                 if post.is_none() && subscription.is_some() {
@@ -167,15 +255,11 @@ pub(crate) async fn checkout(
                 };
             let (referrer_id, referrer_address) =
                 referrer.map_or((None, None), |(id, address)| (Some(id), address));
-            let amount = asset.quote(cents).map_err(|e| {
-                tracing::error!(error = %e, "could not compute asset quote");
-                Error::unavailable("A quote is not available for this asset.")
-            })?;
             let id = token();
             tx.execute(
                 "INSERT INTO orders(id,buyer_id,author_id,post_id,kind,chain,asset,amount,author_address,referrer_id,
                                     referrer_address,commission_bps,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                params![id,buyer,author,post,req.kind,asset.chain,asset.id,amount.to_string(),author_address,
+                params![id,buyer,author,post,req.kind,asset.chain,asset.id,amount,author_address,
                     referrer_id,referrer_address,bps,stamp,stamp + QUOTE_LIFETIME],
             )?;
             id
@@ -243,7 +327,7 @@ fn apply_confirmation(tx: &Transaction<'_>, event: &Event, stamp: i64) -> Result
         [&event.reference],
         |r| Ok(Confirmation { buyer: r.get(0)?, author: r.get(1)?, post: r.get(2)?,
             chain: r.get(3)?, asset: r.get(4)?, due: r.get(5)?, address: r.get(6)?, author_address: r.get(7)?,
-            referrer: r.get(8)?, referrer_address: r.get(9)?, bps: u128::from(r.get::<_, u64>(10)?), status: r.get(11)? }),
+            referrer: r.get(8)?, referrer_address: r.get(9)?, bps: u128::from(r.get::<_, u16>(10)?), status: r.get(11)? }),
     ).optional()?;
     let Some(payment) = payment else {
         return Ok(());
@@ -353,17 +437,8 @@ fn apply_confirmation(tx: &Transaction<'_>, event: &Event, stamp: i64) -> Result
 pub(crate) fn settlement(db: &Connection, command: Command) -> anyhow::Result<()> {
     use serde_json::json;
     match command {
+        Command::Healthcheck => unreachable!("handled before opening the database"),
         Command::Payouts => {
-            let mut query = db.prepare(
-                "SELECT e.order_id,e.role,u.handle,e.asset,e.amount,e.payout_address,o.address
-                 FROM earnings e JOIN users u ON u.id=e.user_id JOIN orders o ON o.id=e.order_id
-                 WHERE e.payout_tx IS NULL ORDER BY o.confirmed_at,e.order_id,e.role",
-            )?;
-            let payouts = query.query_map([], |r| Ok(json!({
-                "order_id":r.get::<_,String>(0)?, "role":r.get::<_,String>(1)?, "handle":r.get::<_,String>(2)?,
-                "asset":r.get::<_,String>(3)?, "amount":r.get::<_,String>(4)?,
-                "payout_address":r.get::<_,Option<String>>(5)?, "deposit_address":r.get::<_,Option<String>>(6)?,
-            })))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let mut query = db.prepare(
                 "SELECT id,order_id,chain,asset,address,amount,received_at FROM confirmed_transfers
                  WHERE disposition='review' ORDER BY received_at",
@@ -375,29 +450,23 @@ pub(crate) fn settlement(db: &Connection, command: Command) -> anyhow::Result<()
             })))?.collect::<rusqlite::Result<Vec<_>>>()?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&json!({"payouts":payouts,"review":review}))?
+                serde_json::to_string_pretty(&json!({
+                    "withdrawals": crate::withdrawals::queue(db)?, "review":review
+                }))?
             );
         }
-        Command::RecordPayout {
-            order,
-            role,
-            transaction,
+        Command::RecordWithdrawal { id, transaction } => {
+            crate::withdrawals::settle(db, &id, &transaction)?
+        }
+        Command::CancelWithdrawal {
+            id,
+            confirm_not_broadcast,
         } => {
             anyhow::ensure!(
-                transaction.len() == 66
-                    && transaction.starts_with("0x")
-                    && transaction[2..].bytes().all(|b| b.is_ascii_hexdigit()),
-                "Expected a 32-byte EVM transaction hash"
+                confirm_not_broadcast,
+                "Confirm the transfer was never broadcast"
             );
-            let transaction = transaction.to_ascii_lowercase();
-            let affected = db.execute(
-                "UPDATE earnings SET payout_tx=? WHERE order_id=? AND role=? AND payout_address IS NOT NULL
-                 AND (payout_tx IS NULL OR payout_tx=?)", params![transaction,order,role,transaction],
-            )?;
-            anyhow::ensure!(
-                affected == 1,
-                "No payable entry, or a different transaction is already recorded"
-            );
+            crate::withdrawals::cancel(db, &id)?;
         }
     }
     Ok(())
@@ -415,7 +484,7 @@ mod tests {
         crate::initialize(&db).unwrap();
         db.execute_batch(
             "INSERT INTO users(id,handle,password_hash) VALUES (1,'buyer','x'),(2,'writer','x'),(3,'friend','x');
-             INSERT INTO posts(id,author_id,body,price,created_at) VALUES (10,2,'locked',200,1);",
+             INSERT INTO posts(id,author_id,body,created_at) VALUES (10,2,'locked',1);",
         ).unwrap();
         db
     }

@@ -18,6 +18,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlencode
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -26,10 +27,12 @@ CHAIN = "eip155:31337"
 ETH = CHAIN + "/slip44:60"
 PROJECT = "repost-smoke"
 BPS = 2500
-# $2,000 / ETH and $1 / token, both for $2 posts.
-PRICE_CENTS = 200
+# Exact author-set prices, in base units.
 ETH_AMOUNT = 10**15
 TOKEN_AMOUNT = 2_000_000
+WITHDRAWAL_BPS = 125
+ETH_NETWORK_FEE = 10**12
+TOKEN_NETWORK_FEE = 20_000
 
 
 def require(condition, message):
@@ -194,6 +197,7 @@ class Stack:
             "SMOKE_PAYROOF_TOKEN": "",
             "SMOKE_WEBHOOK_SECRET": "",
             "SMOKE_ASSETS": "[]",
+            "SMOKE_WITHDRAWALS": "[]",
         }
 
     def compose(self, *args):
@@ -212,14 +216,23 @@ class Stack:
         )
         return "http://" + result.stdout.strip()
 
+    def operator(self, *args):
+        result = subprocess.run(
+            self.command + ["exec", "-T", "repost", "/usr/local/bin/repost", *args],
+            env=self.env, cwd=ROOT, capture_output=True, text=True, timeout=15,
+        )
+        require(result.returncode == 0, f"Repost operator command failed: {result.stderr.strip()}")
+        return result.stdout
 
-def account(browser, handle, payout=None, subscription_price=0):
+
+def account(browser, handle, payout=None, subscription_amount=None):
     credentials = {"handle": handle, "password": "test-only-" + secrets.token_hex(12)}
     browser.post("/api/register", credentials)
     browser.post("/api/login", credentials)
     if payout:
         browser.request("PUT", "/api/settings", {
-            "bio": "", "subscription_price": subscription_price,
+            "bio": "", "payment_chains": [CHAIN],
+            "subscription_amounts": [{"asset": ETH, "amount": str(subscription_amount)}] if subscription_amount else [],
             "commission_bps": BPS, "payout_address": payout,
         })
     return browser
@@ -236,11 +249,28 @@ def pay(anvil, payroof, browser, anonymous, sender, slug, body, asset, expected,
         token=None, subscription_target=None):
     path = f"/api/posts/{slug}"
     require(browser.get(path)["body"] is None, "paid post is exposed before checkout")
-    order = browser.post("/api/checkout", {
-        "kind": "subscription" if subscription_target else "post",
-        "target": subscription_target or slug,
-        "asset": asset,
-    })
+    for method, payload in (("GET", None), ("POST", {"body": "Should not be accepted before payment."})):
+        try:
+            browser.request(method, f"{path}/comments", payload)
+        except RuntimeError as failure:
+            require("HTTP 403" in str(failure) or "HTTP 404" in str(failure), f"wrong locked discussion response: {failure}")
+        else:
+            raise RuntimeError("paywall let an unpaid reader access the discussion")
+    target = {"kind": "subscription" if subscription_target else "post", "target": subscription_target or slug}
+    options = browser.get("/api/checkout/options?" + urlencode(target))
+    require([(choice["id"], choice["amount"]) for choice in options] == [(asset, str(expected))],
+            f"checkout listed options not selected by the author: {options}")
+    for bad_asset, bad_amount, error in (
+        ("eip155:8453/slip44:60", None, "does not offer"),
+        (asset, str(expected + 1), "price changed"),
+    ):
+        try:
+            browser.post("/api/checkout", target | {"asset": bad_asset, "expected_amount": bad_amount})
+        except RuntimeError as failure:
+            require(error in str(failure), f"checkout returned the wrong error: {failure}")
+        else:
+            raise RuntimeError("checkout accepted a disabled network or stale price")
+    order = browser.post("/api/checkout", target | {"asset": asset, "expected_amount": str(expected)})
     require(order["status"] == "pending", "checkout was not pending")
     require(order["asset"] == asset and order["chain"] == CHAIN, "checkout quoted the wrong asset or chain")
     require(order["amount"] == str(expected), f"wrong quote for {asset}: {order['amount']}")
@@ -271,8 +301,63 @@ def pay(anvil, payroof, browser, anonymous, sender, slug, body, asset, expected,
     status = browser.get(order_path)["status"]
     require(status == "confirmed", f"unlocked post but order status was {status!r}")
     require(anonymous.get(path)["body"] is None, "payment unlocked the post for an unrelated visitor")
+    note = browser.post(f"{path}/comments", {"body": "Unlocked discussion."})
+    require(any(item["id"] == note["id"] for item in browser.get(f"{path}/comments")["comments"]),
+            "paid reader could not read their comment")
+    try:
+        anonymous.get(f"{path}/comments")
+    except RuntimeError as failure:
+        require("HTTP 403" in str(failure) or "HTTP 404" in str(failure), f"wrong anonymous discussion response: {failure}")
+    else:
+        raise RuntimeError("discussion was exposed to an unrelated visitor")
     print(f"{asset}: confirmed order {order['id']} from {receipt['transactionHash']}", flush=True)
     return order
+
+
+def withdraw(stack, anvil, browser, sender, recipient, *, asset, gross, network_fee, token=None):
+    state = browser.get("/api/withdrawals")
+    balance = next((item for item in state["balances"] if item["asset"] == asset), None)
+    service_fee = (gross * WITHDRAWAL_BPS + 9_999) // 10_000
+    net = gross - service_fee - network_fee
+    require(balance and balance["eligible"], f"author cannot withdraw eligible {asset}: {balance}")
+    expected = {"available": gross, "service_fee": service_fee, "network_fee": network_fee, "net": net}
+    require(all(balance[key] == str(value) for key, value in expected.items()), f"bad fee split: {balance}")
+    fields = {"asset": asset, "payout_address": recipient, "expected_gross": str(gross), "expected_net": str(net)}
+    row = browser.post("/api/withdrawals", fields)
+    require(row["status"] == "pending" and row["net"] == str(net), f"bad request: {row}")
+    try:
+        browser.post("/api/withdrawals", fields)
+    except RuntimeError as failure:
+        require("HTTP 409" in str(failure) or "HTTP 400" in str(failure), f"unexpected duplicate response: {failure}")
+    else:
+        raise RuntimeError("the same balance was reserved twice")
+    pending = json.loads(stack.operator("payouts"))["withdrawals"]
+    require(any(item["id"] == row["id"] for item in pending), "operator queue omitted the request")
+
+    def destination_balance():
+        if token:
+            call = {"to": token, "data": "0x70a08231" + recipient[2:].rjust(64, "0")}
+            return int(rpc(anvil, "eth_call", call, "latest"), 16)
+        return int(rpc(anvil, "eth_getBalance", recipient, "latest"), 16)
+
+    before = destination_balance()
+    if token:
+        data = "0xa9059cbb" + recipient[2:].rjust(64, "0") + f"{net:064x}"
+        receipt = send(anvil, **{"from": sender}, to=token, data=data)
+        require(receipt["logs"], "ERC-20 payout did not emit a transfer")
+    else:
+        receipt = send(anvil, **{"from": sender}, to=recipient, value=hex(net))
+    require(int(receipt["gasUsed"], 16) > 0, "withdrawal did not consume blockchain gas")
+    require(destination_balance() == before + net, "recipient did not receive the quoted net amount")
+    tx_hash = receipt["transactionHash"]
+    stack.operator("record-withdrawal", row["id"], tx_hash)
+    stack.operator("record-withdrawal", row["id"], tx_hash)  # retry does not pay again
+    state = browser.get("/api/withdrawals")
+    recorded = next(item for item in state["requests"] if item["id"] == row["id"])
+    require(recorded["status"] == "paid" and recorded["tx_hash"] == tx_hash, "withdrawal not recorded as paid")
+    require(not any(item["asset"] == asset and int(item["available"]) > 0 for item in state["balances"]),
+            "paid balance became available again")
+    print(f"{asset}: withdrew {net} base units in {tx_hash}", flush=True)
 
 
 def smoke(stack, origin):
@@ -290,8 +375,13 @@ def smoke(stack, origin):
     wait_for("Payroof scanner and delivery readiness", lambda: payroof.get("/readyz")["ready"])
     stack.env["SMOKE_PAYROOF_TOKEN"] = create_project(payroof)
     stack.env["SMOKE_ASSETS"] = json.dumps([
-        {"id": ETH, "label": "ETH", "chain": CHAIN, "decimals": 18, "usd_cents": 200_000},
-        {"id": token_id, "label": "SMOKE", "chain": CHAIN, "decimals": 6, "usd_cents": 100},
+        {"id": ETH, "label": "ETH", "chain": CHAIN, "decimals": 18},
+        {"id": token_id, "label": "SMOKE", "chain": CHAIN, "decimals": 6},
+        {"id": "eip155:8453/slip44:60", "label": "ETH", "chain": "eip155:8453", "decimals": 18},
+    ])
+    stack.env["SMOKE_WITHDRAWALS"] = json.dumps([
+        {"asset": ETH, "minimum": str(ETH_AMOUNT), "service_fee_bps": WITHDRAWAL_BPS, "network_fee": str(ETH_NETWORK_FEE)},
+        {"asset": token_id, "minimum": "1000000", "service_fee_bps": WITHDRAWAL_BPS, "network_fee": str(TOKEN_NETWORK_FEE)},
     ])
     webhook = payroof.post(f"/v1/projects/{PROJECT}/webhooks", {
         "url": "http://127.0.0.1:8081/api/payroof",
@@ -303,14 +393,18 @@ def smoke(stack, origin):
     wait_for("Repost HTTP server", lambda: repost.request("GET", "/healthz", plain=True).strip() == "ok")
 
     author_handle = "smokeauthor"
-    author = account(Client(origin, browser=True), author_handle, author_payout, PRICE_CENTS)
+    author = account(Client(origin, browser=True), author_handle, author_payout, ETH_AMOUNT)
     referrer = account(Client(origin, browser=True), "smokereferrer", referrer_payout)
     eth_body, token_body = "Direct native payment", "Referral token payment"
     subscriber_body = "Subscribers only"
-    native_slug = author.post("/api/posts", {"body": eth_body, "price": PRICE_CENTS})["slug"]
-    token_slug = author.post("/api/posts", {"body": token_body, "price": PRICE_CENTS})["slug"]
+    native_slug = author.post("/api/posts", {
+        "body": eth_body, "payment_amounts": [{"asset": ETH, "amount": str(ETH_AMOUNT)}],
+    })["slug"]
+    token_slug = author.post("/api/posts", {
+        "body": token_body, "payment_amounts": [{"asset": token_id, "amount": str(TOKEN_AMOUNT)}],
+    })["slug"]
     subscription_slug = author.post("/api/posts", {
-        "body": subscriber_body, "price": 0, "subscribers_only": True,
+        "body": subscriber_body, "subscribers_only": True,
     })["slug"]
     referral = referrer.post(f"/api/posts/{token_slug}/repost")["slug"]
     require(referral != token_slug, "expected a separate referral link")
@@ -351,6 +445,32 @@ def smoke(stack, origin):
     ):
         actual = client.get("/api/earnings")
         require(actual == expected, f"incorrect {label} ledger: expected {expected}; got {actual}")
+
+    personal = {
+        "bio": "", "commission_bps": BPS, "payout_address": author_payout,
+        "withdrawal_minimums": [{"asset": token_id, "amount": str(TOKEN_AMOUNT)}],
+    }
+    author.request("PUT", "/api/settings", personal)
+    token_balance = next(item for item in author.get("/api/withdrawals")["balances"] if item["asset"] == token_id)
+    require(not token_balance["eligible"] and token_balance["minimum"] == str(TOKEN_AMOUNT), "personal minimum did not apply")
+    author.request("PUT", "/api/settings", personal | {"withdrawal_minimums": []})
+    withdraw(stack, anvil, author, sender, author_payout, asset=ETH,
+             gross=2 * ETH_AMOUNT - commission, network_fee=ETH_NETWORK_FEE)
+    withdraw(stack, anvil, author, sender, author_payout, asset=token_id,
+             gross=TOKEN_AMOUNT * (10_000 - BPS) // 10_000, network_fee=TOKEN_NETWORK_FEE, token=token)
+    public_slug = author.post("/api/posts", {"body": "Open discussion."})["slug"]
+    thread = f"/api/posts/{public_slug}/comments"
+    comment = buyer.post(thread, {"body": "First public comment."})
+    closed = author.request("PUT", f"{thread}/settings", {"enabled": False})
+    require(not closed["accepting_comments"], "author could not close their post discussion")
+    view = repost.get(thread)
+    require(not view["accepting_comments"] and view["comments"][0]["id"] == comment["id"],
+            "closing a thread hid previous comments")
+    author.request("PUT", "/api/settings", personal | {"withdrawal_minimums": [], "comments_enabled": False})
+    reopened = author.request("PUT", f"{thread}/settings", {"enabled": True})
+    require(reopened["enabled"] and not reopened["accepting_comments"], "account-wide closure was ignored")
+    author.request("DELETE", f"{thread}/{comment['id']}")
+    require(not repost.get(thread)["comments"], "author could not moderate someone else's comment")
 
 
 def preflight(port):
@@ -404,7 +524,7 @@ def main():
                     print(error, file=sys.stderr)
             else:
                 require(not cleanup_errors, "\n".join(cleanup_errors))
-    print("PASS: ETH, ERC-20, confirmation, isolated post/subscription unlocks and referral ledger")
+    print("PASS: ETH/ERC-20 payments, unlocks, referral credits, and real fee-adjusted withdrawals")
 
 
 if __name__ == "__main__":

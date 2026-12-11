@@ -22,5 +22,9 @@ jobs:
           rustup component add --toolchain stable rustfmt
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
+      - name: Check browser code
+        run: |
+          for script in static/*.js; do node --check "$script" || exit 1; done
+          node --test scripts/media.test.cjs
       - name: Test
         run: cargo +stable test --locked --all-targets

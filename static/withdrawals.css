@@ -1,0 +1,65 @@
+.withdrawals {
+  display: grid;
+  gap: .65rem;
+  padding: 0 18px 24px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.withdrawals p,
+.withdrawals h2,
+.withdrawals h3,
+.withdrawals h4 { margin: 0; }
+
+.withdrawal-title {
+  font: 500 1.65rem/1.2 var(--serif);
+  letter-spacing: -.03em;
+}
+
+.withdrawal-settings {
+  color: var(--accent);
+  text-underline-offset: .14em;
+}
+
+.withdrawal-list {
+  display: grid;
+  gap: .65rem;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.withdrawal-card {
+  min-width: 0;
+  padding: .85rem;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+}
+
+.withdrawal-card h3,
+.withdrawal-card h4 {
+  margin-bottom: .35rem;
+  font-size: 1rem;
+}
+
+.withdrawal-card time { display: block; margin-top: .35rem; }
+.withdrawal-details { margin: .65rem 0; }
+.withdrawal-details div:last-child { padding-bottom: 0; }
+.withdrawal-net { font-weight: 650; }
+.withdrawal-card .button,
+.withdrawal-actions .button { min-height: 44px; }
+.withdrawals .withdrawal-history-title { margin-top: .6rem; font-size: 1.02rem; }
+.withdrawal-actions { margin-top: .75rem; }
+
+@media (min-width: 700px) {
+  .withdrawals { padding-inline: 27px; }
+
+  .withdrawal-details div {
+    display: grid;
+    grid-template-columns: 8.5rem minmax(0, 1fr);
+    gap: .65rem;
+  }
+
+  .withdrawal-details dd { margin: 0; }
+}

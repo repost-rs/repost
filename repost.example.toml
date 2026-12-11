@@ -1,0 +1,72 @@
+# Copy to repost.toml, or run: repost --config /path/to/file.toml
+# Existing CLI flags and environment variables override this file.
+# Relative database, stylesheet, and logo paths resolve beside the config.
+
+[server]
+# TCP listen address. Use 0.0.0.0:8080 inside Docker.
+listen = "127.0.0.1:8080"
+# For Docker, put the database on the persistent /data volume.
+database = "repost.db"
+# Exact browser URL (scheme, host, and port). Public deployments require HTTPS.
+# Omit to use http://localhost on the selected listen port.
+origin = "http://localhost:8080"
+# RUST_LOG-compatible tracing filter, e.g. "info,repost=debug".
+log = "info"
+
+[site]
+# Branding displayed in navigation, page titles, and the reading room.
+name = "Repost"
+tagline = "Good work travels."
+description = "Independent voices and work worth passing on."
+# Browser preferences override these defaults.
+default_theme = "system"        # system, light, dark
+default_accent = "terracotta"    # terracotta, neutral, blue, violet, teal, rose
+default_text_size = "standard"   # standard, large, extra-large
+default_density = "comfortable" # comfortable, compact
+# Optional UTF-8 stylesheet (up to 128 KiB), loaded after built-in styles.
+# Read once at startup. Only use CSS you trust.
+# styles = "repost.example.css"
+# Optional PNG or WebP logo (up to 1 MiB), served as a same-origin image.
+# logo = "logo.webp"
+
+[moderation]
+# Whole-account rolling write limit; deleting a comment does not reset it.
+comments_per_minute = 10
+# Reject repeated text on the same post within this many seconds (0 disables).
+duplicate_comments_seconds = 60
+
+[payroof]
+# Free publishing works without Payroof. Configure project, token and
+# webhook_secret together to accept payments.
+url = "https://api.payroof.top"
+# project = "my-project"
+# token = "prf_REPLACE_ME"                  # Prefer PAYROOF_TOKEN in production.
+# webhook_secret = "whsec_REPLACE_ME"       # Prefer PAYROOF_WEBHOOK_SECRET.
+
+# Uncomment one or more entries to list supported network/token pairs.
+# Authors choose networks and set token amounts for their own content.
+# [[assets]]
+# id = "eip155:8453/slip44:60"
+# label = "ETH"
+# chain = "eip155:8453"                    # Optional: inferred from id.
+# decimals = 18
+#
+# [[assets]]
+# id = "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+# label = "USDC"
+# decimals = 6
+
+# Optional per-token platform withdrawal policies. Omitted assets cannot
+# be withdrawn through the UI. Amounts must be strings in token base units.
+# Authors may raise their own minimum in Settings.
+# [[withdrawals]]
+# asset = "eip155:8453/slip44:60"           # Must match an entry in [[assets]].
+# minimum = "1000000000000000"             # 0.001 ETH
+# service_fee_bps = 125                    # 1.25%, rounded up to a base unit.
+# network_fee = "10000000000000"           # Estimated deduction, not live gas.
+#
+# [[withdrawals]]
+# asset = "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+# minimum = "10000000"                     # 10 USDC
+# service_fee_bps = 125
+# network_fee = "250000"                   # 0.25 USDC; wallet gas is still ETH.

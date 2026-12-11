@@ -1,0 +1,12 @@
+/* Loaded last when site.styles is set. This works with both color schemes. */
+.hero h1 {
+  letter-spacing: -0.075em;
+}
+
+.rail-card {
+  border-radius: 1rem;
+}
+
+.post-detail .post-text {
+  line-height: 1.75;
+}

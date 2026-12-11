@@ -10,11 +10,14 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    App, Error, Result, User, auth::Identity, identity, now, token, touch, user_by_id,
-    valid_address, visitor_cookie,
+    App, Error, Result, User,
+    auth::Identity,
+    identity, now,
+    payroof::Asset,
+    pricing::{PaymentAmount, decode_amounts, validate_chains, validate_choices},
+    token, touch, user_by_id, valid_address, visitor_cookie,
 };
 
-const MAX_PRICE: i64 = 100_000_000;
 const FEED_TOUCH_LIMIT: usize = 20;
 
 #[derive(Serialize)]
@@ -22,11 +25,14 @@ pub struct Post {
     slug: String,
     author: String,
     body: Option<String>,
-    price: i64,
+    payment_amounts: Vec<PaymentAmount>,
     subscribers_only: bool,
-    subscription_price: i64,
+    subscription_amounts: Vec<PaymentAmount>,
     created_at: i64,
     reposted_by: Option<String>,
+    comment_count: i64,
+    comments_enabled: bool,
+    accepting_comments: bool,
     #[serde(skip)]
     post_id: i64,
     #[serde(skip)]
@@ -52,9 +58,12 @@ pub struct Profile {
 #[derive(Deserialize)]
 pub struct Settings {
     bio: String,
-    subscription_price: i64,
     commission_bps: i64,
     payout_address: Option<String>,
+    payment_chains: Option<Vec<String>>,
+    subscription_amounts: Option<Vec<PaymentAmount>>,
+    withdrawal_minimums: Option<Vec<PaymentAmount>>,
+    comments_enabled: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -65,9 +74,21 @@ pub struct Following {
 #[derive(Deserialize)]
 pub struct NewPost {
     body: String,
-    price: i64,
     #[serde(default)]
     subscribers_only: bool,
+    #[serde(default)]
+    payment_amounts: Vec<PaymentAmount>,
+    #[serde(default = "default_comments")]
+    comments_enabled: bool,
+}
+
+fn default_comments() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+pub struct PostPricing {
+    payment_amounts: Vec<PaymentAmount>,
 }
 
 #[derive(Serialize)]
@@ -84,38 +105,79 @@ pub struct Earning {
     order_id: String,
 }
 
-// Use the same entitlement rules for lists and single-post views. The
-// source of the displayed link determines repost attribution, not access.
-const POST_FIELDS: &str = "
-    SELECT l.slug, a.handle,
-           CASE WHEN (p.price = 0 AND NOT p.subscribers_only) OR p.author_id = ?1
+// Share the access rule across feeds, post detail and comment routes.
+macro_rules! readable_sql {
+    () => {
+        "COALESCE(((p.payment_amounts = '[]' AND NOT p.subscribers_only)
+                  OR p.author_id = ?1
                   OR EXISTS (SELECT 1 FROM subscriptions s
                              WHERE s.user_id = ?1 AND s.author_id = p.author_id AND s.expires_at > ?2)
                   OR (NOT p.subscribers_only AND EXISTS (SELECT 1 FROM purchases b
-                             WHERE b.user_id = ?1 AND b.post_id = p.id))
+                             WHERE b.user_id = ?1 AND b.post_id = p.id))), 0)"
+    };
+}
+
+// The source of the displayed link determines repost attribution, not access.
+const POST_FIELDS: &str = concat!(
+    "SELECT l.slug, a.handle, CASE WHEN ",
+    readable_sql!(),
+    "
                 THEN p.body END,
-           p.price, a.subscription_price, p.created_at,
+           p.created_at,
            CASE WHEN l.owner_id != p.author_id THEN owner.handle END,
-           p.id, p.author_id, l.owner_id, p.subscribers_only
+           p.id, p.author_id, l.owner_id, p.subscribers_only,
+           p.payment_amounts, a.subscription_amounts,
+           (SELECT COUNT(*) FROM post_comments c WHERE c.post_id=p.id),
+           p.comments_enabled, p.comments_enabled AND a.comments_enabled
     FROM posts p
     JOIN users a ON a.id = p.author_id
     JOIN links l ON l.post_id = p.id
     JOIN users owner ON owner.id = l.owner_id
-";
+"
+);
 
 fn post_row(row: &Row<'_>) -> rusqlite::Result<Post> {
+    let body: Option<String> = row.get(2)?;
     Ok(Post {
         slug: row.get(0)?,
         author: row.get(1)?,
-        body: row.get(2)?,
-        price: row.get(3)?,
-        subscription_price: row.get(4)?,
-        created_at: row.get(5)?,
-        reposted_by: row.get(6)?,
-        post_id: row.get(7)?,
-        author_id: row.get(8)?,
-        link_owner_id: row.get(9)?,
-        subscribers_only: row.get(10)?,
+        comment_count: if body.is_some() { row.get(11)? } else { 0 },
+        body,
+        created_at: row.get(3)?,
+        reposted_by: row.get(4)?,
+        post_id: row.get(5)?,
+        author_id: row.get(6)?,
+        link_owner_id: row.get(7)?,
+        subscribers_only: row.get(8)?,
+        payment_amounts: row_amounts(row, 9)?,
+        subscription_amounts: row_amounts(row, 10)?,
+        comments_enabled: row.get(12)?,
+        accepting_comments: row.get(13)?,
+    })
+}
+
+pub(crate) fn comment_target(
+    db: &Connection,
+    viewer: Option<i64>,
+    slug: &str,
+) -> Result<(i64, i64, bool, bool)> {
+    db.query_row(
+        concat!("SELECT p.id,p.author_id,", readable_sql!(),
+            ", p.comments_enabled AND a.comments_enabled
+             FROM links l JOIN posts p ON p.id=l.post_id JOIN users a ON a.id=p.author_id WHERE l.slug=?3"),
+        params![viewer, now(), slug],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?.ok_or_else(Error::not_found)
+}
+
+fn row_amounts(row: &Row<'_>, index: usize) -> rusqlite::Result<Vec<PaymentAmount>> {
+    let raw: String = row.get(index)?;
+    decode_amounts(&raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            std::io::Error::other(error.1).into(),
+        )
     })
 }
 
@@ -199,14 +261,15 @@ fn listed_posts(
          ORDER BY COALESCE(r.created_at, p.created_at) DESC, p.id DESC, l.owner_id DESC
          LIMIT 50"
     );
-    let mut stmt = db.prepare(&sql)?;
+    let mut stmt = db.prepare_cached(&sql)?;
     let rows = stmt.query_map(params![viewer, now(), profile, following], post_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn post_by_slug(db: &Connection, viewer: Option<i64>, slug: &str) -> Result<Post> {
     let sql = format!("{POST_FIELDS} WHERE l.slug = ?3");
-    db.query_row(&sql, params![viewer, now(), slug], post_row)
+    db.prepare_cached(&sql)?
+        .query_row(params![viewer, now(), slug], post_row)
         .optional()?
         .ok_or_else(Error::not_found)
 }
@@ -277,6 +340,7 @@ pub async fn profile(
     let mut user = user_by_id(&db, author)?;
     if viewer.user != Some(author) {
         user.payout_address = None;
+        user.withdrawal_minimums = None;
     }
     let (following, subscribed) = db.query_row(
         "SELECT EXISTS (SELECT 1 FROM follows WHERE follower_id = ?1 AND author_id = ?2),
@@ -301,11 +365,8 @@ pub async fn profile(
     ))
 }
 
-fn validate_price(price: i64) -> Result<()> {
-    if !(0..=MAX_PRICE).contains(&price) {
-        return Err(Error::bad("price must be between 0 and 100000000 cents"));
-    }
-    Ok(())
+fn encode<T: Serialize + ?Sized>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(|_| Error::internal())
 }
 
 pub async fn settings(
@@ -315,11 +376,26 @@ pub async fn settings(
 ) -> Result<Json<User>> {
     let mut db = app.db.lock().map_err(|_| Error::internal())?;
     let viewer = identity(&db, &headers)?.require()?;
-    validate_price(input.subscription_price)?;
     if !(100..=5000).contains(&input.commission_bps) {
         return Err(Error::bad("commission must be between 100 and 5000 bps"));
     }
-    if input.subscription_price == 0 {
+    let current = user_by_id(&db, viewer)?;
+    if let Some(minimums) = &input.withdrawal_minimums {
+        validate_choices(&app.assets, None, minimums)?;
+    }
+    let minimums = input
+        .withdrawal_minimums
+        .or(current.withdrawal_minimums)
+        .unwrap_or_default();
+    if let Some(chains) = input.payment_chains.as_deref() {
+        validate_chains(&app.assets, chains)?;
+    }
+    let chains = input.payment_chains.unwrap_or(current.payment_chains);
+    let amounts = input
+        .subscription_amounts
+        .unwrap_or(current.subscription_amounts);
+    validate_choices(&app.assets, Some(&chains), &amounts)?;
+    if amounts.is_empty() {
         let has_subscriber_posts: bool = db.query_row(
             "SELECT EXISTS (SELECT 1 FROM posts WHERE author_id = ?1 AND subscribers_only)",
             [viewer],
@@ -341,16 +417,18 @@ pub async fn settings(
     }
     if address.is_none() {
         let has_paid_posts: bool = db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM posts WHERE author_id = ?1 AND price > 0)",
+            "SELECT EXISTS (SELECT 1 FROM posts
+                            WHERE author_id = ?1 AND payment_amounts != '[]')",
             [viewer],
             |row| row.get(0),
         )?;
-        if input.subscription_price > 0 || has_paid_posts {
+        if !amounts.is_empty() || has_paid_posts {
             return Err(Error::bad("a payout address is required for paid content"));
         }
     }
+    let address = address.map(str::to_ascii_lowercase);
     let tx = db.transaction()?;
-    if let Some(address) = address {
+    if let Some(address) = &address {
         tx.execute(
             "UPDATE earnings SET payout_address = ?1
              WHERE user_id = ?2 AND payout_address IS NULL
@@ -359,9 +437,19 @@ pub async fn settings(
         )?;
     }
     tx.execute(
-        "UPDATE users SET bio = ?1, subscription_price = ?2, commission_bps = ?3, payout_address = ?4
-         WHERE id = ?5",
-        params![input.bio, input.subscription_price, input.commission_bps, address, viewer],
+        "UPDATE users SET bio = ?1, commission_bps = ?2, payout_address = ?3,
+                          payment_chains = ?4, subscription_amounts = ?5, withdrawal_minimums = ?6, comments_enabled = ?7
+         WHERE id = ?8",
+        params![
+            input.bio,
+            input.commission_bps,
+            address,
+            encode(&chains)?,
+            encode(&amounts)?,
+            encode(&minimums)?,
+            input.comments_enabled.unwrap_or(current.comments_enabled),
+            viewer,
+        ],
     )?;
     let user = user_by_id(&tx, viewer)?;
     tx.commit()?;
@@ -393,6 +481,23 @@ pub async fn follow(
     Ok(Json(Following { following }))
 }
 
+fn validate_post_pricing(
+    assets: &[Asset],
+    user: &User,
+    subscribers_only: bool,
+    amounts: &[PaymentAmount],
+) -> Result<()> {
+    if subscribers_only && !amounts.is_empty() {
+        return Err(Error::bad(
+            "subscriber-only posts cannot have a per-post price",
+        ));
+    }
+    if !amounts.is_empty() && !user.payout_address.as_deref().is_some_and(valid_address) {
+        return Err(Error::bad("a payout address is required for paid content"));
+    }
+    validate_choices(assets, Some(&user.payment_chains), amounts)
+}
+
 pub async fn create_post(
     State(app): State<App>,
     headers: HeaderMap,
@@ -400,40 +505,71 @@ pub async fn create_post(
 ) -> Result<Json<Post>> {
     let mut db = app.db.lock().map_err(|_| Error::internal())?;
     let viewer = identity(&db, &headers)?.require()?;
-    validate_price(input.price)?;
     if input.body.trim().is_empty() {
         return Err(Error::bad("post body is required"));
     }
-    if input.subscribers_only {
-        if input.price != 0 {
-            return Err(Error::bad(
-                "subscriber-only posts cannot have a per-post price",
-            ));
-        }
-        if user_by_id(&db, viewer)?.subscription_price == 0 {
+    if input.body.encode_utf16().take(4_001).count() > 4_000 {
+        return Err(Error::bad("Posts can contain up to 4,000 characters."));
+    }
+    if input.subscribers_only || !input.payment_amounts.is_empty() {
+        let user = user_by_id(&db, viewer)?;
+        validate_post_pricing(
+            &app.assets,
+            &user,
+            input.subscribers_only,
+            &input.payment_amounts,
+        )?;
+        if input.subscribers_only && user.subscription_amounts.is_empty() {
             return Err(Error::bad(
                 "set a subscription price before creating subscriber-only posts",
             ));
         }
-    } else if input.price > 0 {
-        let user = user_by_id(&db, viewer)?;
-        if !user.payout_address.as_deref().is_some_and(valid_address) {
-            return Err(Error::bad("a payout address is required for paid content"));
-        }
     }
     let tx = db.transaction()?;
     tx.execute(
-        "INSERT INTO posts (author_id, body, price, created_at, subscribers_only)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO posts (author_id, body, comments_enabled, created_at, subscribers_only, payment_amounts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             viewer,
             input.body,
-            input.price,
+            input.comments_enabled,
             now(),
-            input.subscribers_only
+            input.subscribers_only,
+            encode(&input.payment_amounts)?,
         ],
     )?;
     let slug = link_for(&tx, tx.last_insert_rowid(), viewer)?;
+    let result = post_by_slug(&tx, Some(viewer), &slug)?;
+    tx.commit()?;
+    Ok(Json(result))
+}
+
+pub async fn post_pricing(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Json(input): Json<PostPricing>,
+) -> Result<Json<Post>> {
+    let mut db = app.db.lock().map_err(|_| Error::internal())?;
+    let viewer = identity(&db, &headers)?.require()?;
+    let post = post_by_slug(&db, Some(viewer), &slug)?;
+    if viewer != post.author_id {
+        return Err(Error::not_found());
+    }
+    if !input.payment_amounts.is_empty() {
+        let user = user_by_id(&db, viewer)?;
+        validate_post_pricing(
+            &app.assets,
+            &user,
+            post.subscribers_only,
+            &input.payment_amounts,
+        )?;
+    }
+    let tx = db.transaction()?;
+    tx.execute(
+        "UPDATE posts SET payment_amounts = ?1 WHERE id = ?2",
+        params![encode(&input.payment_amounts)?, post.post_id],
+    )?;
     let result = post_by_slug(&tx, Some(viewer), &slug)?;
     tx.commit()?;
     Ok(Json(result))
@@ -513,6 +649,155 @@ pub async fn earnings(State(app): State<App>, headers: HeaderMap) -> Result<Json
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{from_value, json};
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn author_can_set_direct_prices_and_disable_post_chains_without_unlocking() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::initialize(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO users (id, handle, password_hash) VALUES (1, 'author', ''), (2, 'reader', '');",
+        )
+        .unwrap();
+        let session = |id| {
+            let token = token();
+            db.execute(
+                "INSERT INTO sessions VALUES (?1, ?2, ?3)",
+                params![hex::encode(Sha256::digest(&token)), id, now() + 3600],
+            )
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("repost_session={token}")).unwrap(),
+            );
+            headers
+        };
+        let (author, reader) = (session(1_i64), session(2_i64));
+        let app = App {
+            db: Arc::new(Mutex::new(db)),
+            assets: Arc::new(vec![Asset {
+                id: "eip155:1/slip44:60".into(),
+                label: "ETH".into(),
+                chain: "eip155:1".into(),
+                decimals: 18,
+            }]),
+            withdrawal_policies: Arc::new(vec![]),
+            site: Arc::default(),
+            moderation: Default::default(),
+            origin: "http://localhost:8080".into(),
+            secure: false,
+            payroof: None,
+            auth: Arc::new(crate::auth::Limiter::new().unwrap()),
+        };
+        let quotes = json!([{"asset": "eip155:1/slip44:60", "amount": "250"}]);
+        let update_settings = |changes: serde_json::Value| {
+            let mut value = json!({
+                "bio": "", "commission_bps": 1000,
+                "payout_address": "0x1111111111111111111111111111111111111111"
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(changes.as_object().unwrap().clone());
+            settings(
+                State(app.clone()),
+                author.clone(),
+                Json(from_value(value).unwrap()),
+            )
+        };
+        assert!(
+            update_settings(json!({"payment_chains": ["eip155:137"]}))
+                .await
+                .is_err()
+        );
+        let _ = update_settings(
+            json!({"payment_chains": ["eip155:1"], "subscription_amounts": quotes}),
+        )
+        .await
+        .unwrap();
+        let Json(preserved) = update_settings(json!({})).await.unwrap();
+        assert_eq!(preserved.payment_chains, ["eip155:1"]);
+        assert_eq!(preserved.subscription_amounts[0].amount, "250");
+        assert!(
+            update_settings(
+                json!({"subscription_amounts": [{"asset":"eip155:1/slip44:60","amount":"0"}]})
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            update_settings(json!({"payment_chains": []}))
+                .await
+                .is_err()
+        );
+
+        let create = |input| {
+            create_post(
+                State(app.clone()),
+                author.clone(),
+                Json(from_value(input).unwrap()),
+            )
+        };
+        assert!(
+            create(json!({"body": "mixed", "subscribers_only": true, "payment_amounts": quotes}))
+                .await
+                .is_err()
+        );
+        let Json(paid) = create(json!({"body": "direct paid", "payment_amounts": quotes}))
+            .await
+            .unwrap();
+        assert_eq!(paid.subscription_amounts[0].amount, "250");
+        let guest_post = || post_by_slug(&app.db.lock().unwrap(), None, &paid.slug).unwrap();
+        assert!(guest_post().body.is_none());
+
+        let reprice = |headers, slug: &str, amounts| {
+            post_pricing(
+                State(app.clone()),
+                headers,
+                Path(slug.to_owned()),
+                Json(from_value(json!({"payment_amounts": amounts})).unwrap()),
+            )
+        };
+        assert!(reprice(reader, &paid.slug, json!([])).await.is_err());
+        let Json(disabled) =
+            update_settings(json!({"payment_chains": [], "subscription_amounts": []}))
+                .await
+                .unwrap();
+        assert!(disabled.payment_chains.is_empty());
+        assert_eq!(guest_post().payment_amounts[0].amount, "250");
+        assert!(guest_post().body.is_none());
+        assert!(
+            reprice(author.clone(), &paid.slug, quotes.clone())
+                .await
+                .is_err()
+        );
+        let _ = reprice(author.clone(), &paid.slug, json!([]))
+            .await
+            .unwrap();
+        assert_eq!(guest_post().body.as_deref(), Some("direct paid"));
+
+        let _ = update_settings(
+            json!({"payment_chains": ["eip155:1"], "subscription_amounts": quotes}),
+        )
+        .await
+        .unwrap();
+        let Json(members) = create(json!({"body": "members", "subscribers_only": true}))
+            .await
+            .unwrap();
+        assert!(
+            reprice(author.clone(), &members.slug, quotes)
+                .await
+                .is_err()
+        );
+        assert!(
+            update_settings(json!({"subscription_amounts": []}))
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn lists_gate_bodies_and_choose_first_displayed_post_per_author()
@@ -522,20 +807,21 @@ mod tests {
 
     fn check_lists_and_touches() -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("schema.sql"))?;
+        crate::initialize(&db).expect("initialize social test database");
         db.execute_batch(
-            "
-            INSERT INTO users (id, handle, password_hash, subscription_price)
-              VALUES (1, 'author', '', 100), (2, 'reposter', '', 0), (3, 'sharer', '', 0),
-                     (4, 'follower', '', 0), (5, 'buyer', '', 0), (6, 'subscriber', '', 0),
-                     (7, 'expired', '', 0);
-            INSERT INTO posts (id, author_id, body, price, created_at)
-              VALUES (1, 1, 'paid body', 200, 10), (2, 1, 'free body', 0, 20);
+            r#"
+            INSERT INTO users (id, handle, password_hash)
+              VALUES (1, 'author', ''), (2, 'reposter', ''), (3, 'sharer', ''),
+                     (4, 'follower', ''), (5, 'buyer', ''), (6, 'subscriber', ''),
+                     (7, 'expired', '');
+            INSERT INTO posts (id, author_id, body, payment_amounts, created_at)
+              VALUES (1, 1, 'paid body', '[{"asset":"eip155:1/slip44:60","amount":"200"}]', 10),
+                     (2, 1, 'free body', '[]', 20);
             INSERT INTO links VALUES ('canonical', 1, 1), ('repost', 1, 2), ('share', 1, 3), ('free', 2, 1);
             INSERT INTO reposts VALUES (2, 1, 30);
             INSERT INTO follows VALUES (4, 2);
             INSERT INTO purchases VALUES (5, 1);
-            ",
+            "#,
         )?;
         db.execute(
             "INSERT INTO subscriptions VALUES (6, 1, ?1), (7, 1, ?2)",
@@ -611,8 +897,8 @@ mod tests {
         assert!(post_by_slug(&db, Some(7), "share")?.body.is_none());
         db.execute_batch(
             "
-            INSERT INTO posts (id, author_id, body, price, created_at, subscribers_only)
-              VALUES (3, 1, 'subscribers only', 0, 40, 1);
+            INSERT INTO posts (id, author_id, body, created_at, subscribers_only)
+              VALUES (3, 1, 'subscribers only', 40, 1);
             INSERT INTO links VALUES ('members', 3, 1);
             ",
         )?;

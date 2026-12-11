@@ -1,0 +1,136 @@
+.editor {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.editor-writing, .editor-preview {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface);
+}
+
+.editor .compose-body {
+  min-height: 180px;
+  padding: 12px;
+  line-height: 1.6;
+}
+
+.editor .field > label {
+  font-size: .87rem;
+  font-weight: 650;
+}
+
+.editor-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 10px;
+  margin-top: 5px;
+}
+
+.editor-count {
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-size: .81rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.editor-count-over, .editor-media-error {
+  color: var(--accent);
+}
+
+.editor-tools, .editor-media-actions, .editor-preview-media {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.editor-tools {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.editor .button {
+  min-height: 44px;
+}
+
+.editor-tools .button[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: var(--accent-wash);
+  color: var(--accent);
+}
+
+.editor-media-panel {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--wash);
+}
+
+.editor-media-panel[hidden], .editor-preview-media[hidden] {
+  display: none;
+}
+
+.editor-media-panel input[aria-invalid="true"] {
+  border-color: var(--accent);
+}
+
+.editor-media-error {
+  margin: 0;
+  font-size: .85rem;
+  overflow-wrap: anywhere;
+}
+
+.editor-media-error:empty {
+  position: absolute;
+}
+
+.editor-preview {
+  border-top: 2px solid var(--accent);
+}
+
+.editor-preview-head {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.editor-preview-head p {
+  margin: 0 0 3px;
+}
+
+.editor-preview-head h2 {
+  margin: 0;
+  font: 500 1.45rem/1.1 var(--serif);
+  letter-spacing: -.035em;
+}
+
+.editor-preview-empty {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: .87rem;
+}
+
+.editor-preview-media {
+  margin-top: 10px;
+}
+
+.editor-preview-content > :last-child {
+  margin-bottom: 0;
+}
+
+@media (min-width: 1180px) {
+  .editor {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+    align-items: start;
+  }
+}

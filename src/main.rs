@@ -1,7 +1,12 @@
 mod auth;
 mod checkout;
+mod comments;
+mod config;
 mod payroof;
+mod pricing;
 mod social;
+mod web;
+mod withdrawals;
 
 use std::{
     net::SocketAddr,
@@ -12,12 +17,10 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, Request},
-    http::{HeaderValue, Method, StatusCode, header},
-    middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
-    routing::{get, post, put},
+    Json,
+    extract::Request,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use clap::{Parser, Subcommand};
 use rusqlite::Connection;
@@ -25,36 +28,51 @@ use serde::Serialize;
 
 use auth::{identity, visitor_cookie};
 use payroof::{Asset, Payroof};
+use web::router;
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
 struct Cli {
+    /// Startup TOML file. Defaults to ./repost.toml if present.
+    #[arg(long, env = "REPOST_CONFIG", global = true)]
+    config: Option<PathBuf>,
     /// TCP address to bind.
-    #[arg(long, env = "REPOST_LISTEN", default_value = "127.0.0.1:8080")]
-    listen: SocketAddr,
+    #[arg(long, env = "REPOST_LISTEN")]
+    listen: Option<SocketAddr>,
     /// SQLite file on persistent local storage.
-    #[arg(long, env = "REPOST_DATABASE", default_value = "repost.db")]
-    database: PathBuf,
-    /// Public browser origin, including scheme and port if nonstandard.
-    #[arg(long, env = "REPOST_ORIGIN", default_value = "http://localhost:8080")]
-    origin: String,
+    #[arg(long, env = "REPOST_DATABASE")]
+    database: Option<PathBuf>,
+    /// Public browser origin; defaults to localhost on the listen port.
+    #[arg(long, env = "REPOST_ORIGIN")]
+    origin: Option<String>,
     /// Payroof API base URL.
-    #[arg(long, env = "PAYROOF_URL", default_value = "https://api.payroof.top")]
-    payroof_url: String,
+    #[arg(long, env = "PAYROOF_URL")]
+    payroof_url: Option<String>,
+    /// Tracing filter, such as "info" or "repost=debug".
+    #[arg(long, env = "RUST_LOG")]
+    log: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Probe the configured local listener without opening the database.
+    Healthcheck,
     /// Export outstanding payout obligations and transfers needing review as JSON.
     Payouts,
-    /// Record a payout sent from the operator's wallet, after verification on chain.
-    RecordPayout {
-        order: String,
-        #[arg(value_parser = ["author", "referrer"])]
-        role: String,
+    /// Record a requested withdrawal after verifying its transfer on chain.
+    RecordWithdrawal {
+        #[arg(allow_hyphen_values = true)]
+        id: String,
         transaction: String,
+    },
+    /// Release a pending reservation only when no transfer has been broadcast.
+    CancelWithdrawal {
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+        #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+        confirm_not_broadcast: bool,
     },
 }
 
@@ -63,9 +81,19 @@ struct App {
     db: Arc<Mutex<Connection>>,
     payroof: Option<Payroof>,
     assets: Arc<Vec<Asset>>,
+    withdrawal_policies: Arc<Vec<withdrawals::Policy>>,
+    site: Arc<InstanceStyle>,
+    moderation: config::Moderation,
     origin: Arc<str>,
     secure: bool,
     auth: Arc<auth::Limiter>,
+}
+
+#[derive(Default)]
+struct InstanceStyle {
+    branding: config::Branding,
+    css: String,
+    logo: Option<config::Logo>,
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -111,19 +139,30 @@ impl From<rusqlite::Error> for Error {
 struct User {
     handle: String,
     bio: String,
-    subscription_price: u64,
-    commission_bps: u64,
+    commission_bps: u16,
+    comments_enabled: bool,
+    payment_chains: Vec<String>,
+    subscription_amounts: Vec<pricing::PaymentAmount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    withdrawal_minimums: Option<Vec<pricing::PaymentAmount>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     payout_address: Option<String>,
 }
 
 fn user_by_id(db: &Connection, id: i64) -> Result<User> {
-    db.query_row(
-        "SELECT handle, bio, subscription_price, commission_bps, payout_address FROM users WHERE id=?",
+    let (mut user, chains, amounts, withdrawal_minimums) = db.query_row(
+        "SELECT handle,bio,comments_enabled,commission_bps,payout_address,payment_chains,subscription_amounts,withdrawal_minimums
+         FROM users WHERE id=?",
         [id],
-        |r| Ok(User { handle: r.get(0)?, bio: r.get(1)?, subscription_price: r.get(2)?,
-            commission_bps: r.get(3)?, payout_address: r.get(4)? }),
-    ).map_err(Into::into)
+        |r| Ok((User { handle: r.get(0)?, bio: r.get(1)?, comments_enabled: r.get(2)?,
+            commission_bps: r.get(3)?, payout_address: r.get(4)?,
+            payment_chains: Vec::new(), subscription_amounts: Vec::new(), withdrawal_minimums: None },
+            r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?)),
+    )?;
+    user.payment_chains = pricing::decode_chains(&chains)?;
+    user.subscription_amounts = pricing::decode_amounts(&amounts)?;
+    user.withdrawal_minimums = Some(pricing::decode_amounts(&withdrawal_minimums)?);
+    Ok(user)
 }
 
 fn valid_address(address: &str) -> bool {
@@ -169,17 +208,20 @@ fn touch(
 fn initialize(conn: &Connection) -> anyhow::Result<()> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    const SCHEMA_VERSION: i64 = 5;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match version {
         0 => {
-            let tx = conn.unchecked_transaction()?;
             tx.execute_batch(include_str!("schema.sql"))?;
-            tx.execute_batch("PRAGMA user_version=1")?;
-            tx.commit()?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
-        1 => {}
-        _ => bail!("Unsupported SQLite schema version {version}"),
+        SCHEMA_VERSION => {}
+        _ => bail!(
+            "Unsupported SQLite schema version {version}; use a fresh database (back up your old data first)"
+        ),
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -201,138 +243,90 @@ fn open_database(path: &std::path::Path) -> anyhow::Result<Connection> {
     Ok(conn)
 }
 
-async fn security(origin: Arc<str>, mut request: Request, next: Next) -> Response {
-    if origin.starts_with("https://") {
-        auth::ignore_local_cookies(request.headers_mut());
-    }
-    let safe = matches!(
-        *request.method(),
-        Method::GET | Method::HEAD | Method::OPTIONS
-    );
-    let actual_origin = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok());
-    let webhook = request.uri().path() == "/api/payroof";
-    let mut res = if !safe && !webhook && actual_origin != Some(origin.as_ref()) {
-        Error(StatusCode::FORBIDDEN, "The request origin is not allowed.").into_response()
-    } else {
-        next.run(request).await
-    };
-    let headers = res.headers_mut();
-    for (name, value) in [
-        ("cache-control", "no-store"),
-        ("x-content-type-options", "nosniff"),
-        ("x-frame-options", "DENY"),
-        ("referrer-policy", "no-referrer"),
-        (
-            "permissions-policy",
-            "camera=(), microphone=(), geolocation=()",
-        ),
-        (
-            "content-security-policy",
-            concat!(
-                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; ",
-                "img-src 'self' https://i.imgur.com https://images.unsplash.com; ",
-                "media-src https://i.imgur.com; ",
-                "frame-src https://www.youtube-nocookie.com https://player.vimeo.com; ",
-                "base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
-            ),
-        ),
-    ] {
-        headers.insert(name, HeaderValue::from_static(value));
-    }
-    if origin.starts_with("https://") {
-        headers.insert(
-            header::STRICT_TRANSPORT_SECURITY,
-            HeaderValue::from_static("max-age=31536000"),
-        );
-    }
-    res
+fn loopback(url: &url::Url) -> bool {
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
-fn router(app: App) -> Router {
-    let origin = app.origin.clone();
-    Router::new()
-        .route("/healthz", get(|| async { "ok\n" }))
-        .route("/api/me", get(auth::me))
-        .route("/api/register", post(auth::register))
-        .route("/api/login", post(auth::login))
-        .route("/api/logout", post(auth::logout))
-        .route("/api/feed", get(social::feed))
-        .route("/api/users/{handle}", get(social::profile))
-        .route("/api/users/{handle}/follow", post(social::follow))
-        .route("/api/settings", put(social::settings))
-        .route("/api/posts", post(social::create_post))
-        .route("/api/posts/{slug}", get(social::post))
-        .route("/api/posts/{slug}/share", post(social::share))
-        .route("/api/posts/{slug}/repost", post(social::repost))
-        .route("/api/assets", get(checkout::assets))
-        .route("/api/checkout", post(checkout::checkout))
-        .route("/api/orders/{id}", get(checkout::order))
-        .route("/api/earnings", get(social::earnings))
-        .route("/api/payroof", post(checkout::webhook))
-        .route(
-            "/static/app.js",
-            get(|| async {
-                (
-                    [(
-                        header::CONTENT_TYPE,
-                        "application/javascript; charset=utf-8",
-                    )],
-                    include_str!("../static/app.js"),
-                )
-            }),
-        )
-        .route(
-            "/static/app.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("../static/app.css"),
-                )
-            }),
-        )
-        .route(
-            "/static/mark.svg",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "image/svg+xml")],
-                    include_str!("../static/mark.svg"),
-                )
-            }),
-        )
-        .fallback(|method: Method, uri: axum::http::Uri| async move {
-            if matches!(method, Method::GET | Method::HEAD)
-                && uri.path() != "/api"
-                && !uri.path().starts_with("/api/")
-                && !uri.path().starts_with("/static/")
-            {
-                Html(include_str!("../static/index.html")).into_response()
-            } else {
-                Error::not_found().into_response()
-            }
-        })
-        .with_state(app)
-        .layer(DefaultBodyLimit::max(64 * 1024))
-        .layer(middleware::from_fn(move |request, next| {
-            security(origin.clone(), request, next)
-        }))
+fn valid_write_origin(configured: &str, request: &Request) -> bool {
+    let mut origins = request.headers().get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    if origin == configured {
+        return true;
+    }
+    // A local browser can use a different spelling of loopback, but must still
+    // send a same-origin request to that exact host and port.
+    if !configured.starts_with("http://") || !origin.starts_with("http://") {
+        return false;
+    }
+    let (Ok(configured), Ok(actual)) = (url::Url::parse(configured), url::Url::parse(origin))
+    else {
+        return false;
+    };
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| request.uri().authority().map(|value| value.as_str()));
+    loopback(&configured)
+        && loopback(&actual)
+        && configured.port_or_known_default() == actual.port_or_known_default()
+        && actual.origin().ascii_serialization() == origin
+        && host.is_some_and(|host| origin.strip_prefix("http://") == Some(host))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let file = config::load(cli.config.as_deref())?;
+    let listen = cli
+        .listen
+        .or(file.server.listen)
+        .or_else(|| {
+            std::env::var("REPOST_DEFAULT_LISTEN")
+                .ok()
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8080)));
+    if matches!(cli.command, Some(Command::Healthcheck)) {
+        return healthcheck(listen).await;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_new(
+                cli.log.or(file.server.log).as_deref().unwrap_or("info"),
+            )
+            .context("invalid log filter")?,
         )
         .init();
-    let db = open_database(&cli.database)?;
+    let database = cli
+        .database
+        .or(file.server.database)
+        .or_else(|| std::env::var_os("REPOST_DEFAULT_DATABASE").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("repost.db"));
+    let configured = payroof::assets(
+        &std::env::var("REPOST_ASSETS")
+            .ok()
+            .unwrap_or(serde_json::to_string(&file.assets)?),
+    )?;
+    let withdrawal_policies = withdrawals::policies(
+        &std::env::var("REPOST_WITHDRAWALS")
+            .ok()
+            .unwrap_or(serde_json::to_string(&file.withdrawals)?),
+        &configured,
+    )?;
     if let Some(command) = cli.command {
-        return checkout::settlement(&db, command);
+        return checkout::settlement(&open_database(&database)?, command);
     }
-    let url = url::Url::parse(&cli.origin).context("invalid REPOST_ORIGIN")?;
+    let public_origin = cli
+        .origin
+        .or(file.server.origin)
+        .unwrap_or_else(|| format!("http://localhost:{}", listen.port()));
+    let url = url::Url::parse(&public_origin).context("invalid REPOST_ORIGIN")?;
     let origin = url.origin().ascii_serialization();
     ensure!(
         matches!(url.scheme(), "https" | "http")
@@ -345,29 +339,48 @@ async fn main() -> anyhow::Result<()> {
     );
     let secure = url.scheme() == "https";
     ensure!(
-        secure || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        secure || loopback(&url),
         "public origins require HTTPS; terminate TLS at your reverse proxy"
     );
-    let configured =
-        payroof::assets(&std::env::var("REPOST_ASSETS").unwrap_or_else(|_| "[]".to_owned()))?;
-    let credentials = ["PAYROOF_PROJECT", "PAYROOF_TOKEN", "PAYROOF_WEBHOOK_SECRET"]
-        .map(|key| std::env::var(key).ok());
+    let credentials = [
+        std::env::var("PAYROOF_PROJECT")
+            .ok()
+            .or(file.payroof.project),
+        std::env::var("PAYROOF_TOKEN").ok().or(file.payroof.token),
+        std::env::var("PAYROOF_WEBHOOK_SECRET")
+            .ok()
+            .or(file.payroof.webhook_secret),
+    ];
     let payroof = match credentials {
         [Some(project), Some(bearer), Some(secret)] => {
-            Some(Payroof::new(&cli.payroof_url, project, bearer, &secret)?)
+            let base = cli.payroof_url.or(file.payroof.url);
+            Some(Payroof::new(
+                base.as_deref().unwrap_or("https://api.payroof.top"),
+                project,
+                bearer,
+                &secret,
+            )?)
         }
         [None, None, None] if configured.is_empty() => None,
         _ => bail!("Configure PAYROOF_PROJECT, PAYROOF_TOKEN and PAYROOF_WEBHOOK_SECRET together"),
     };
+    let (branding, css, logo) = file.site.load_branding()?;
     let app = App {
-        db: Arc::new(Mutex::new(db)),
+        db: Arc::new(Mutex::new(open_database(&database)?)),
         payroof,
         assets: Arc::new(configured),
+        withdrawal_policies: Arc::new(withdrawal_policies),
+        site: Arc::new(InstanceStyle {
+            branding,
+            css,
+            logo,
+        }),
+        moderation: file.moderation,
         origin: origin.into(),
         secure,
         auth: Arc::new(auth::Limiter::new()?),
     };
-    let listener = tokio::net::TcpListener::bind(cli.listen).await?;
+    let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(address = %listener.local_addr()?, "repost listening");
     axum::serve(
         listener,
@@ -375,6 +388,29 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(shutdown())
     .await?;
+    Ok(())
+}
+
+async fn healthcheck(mut address: SocketAddr) -> anyhow::Result<()> {
+    if address.ip().is_unspecified() {
+        address.set_ip(if address.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()?
+        .get(format!("http://{address}/healthz"))
+        .send()
+        .await?;
+    ensure!(
+        response.status() == StatusCode::OK,
+        "local health probe failed"
+    );
     Ok(())
 }
 
@@ -397,6 +433,64 @@ mod tests {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
 
+    #[test]
+    fn payout_cli_accepts_opaque_ids_with_leading_hyphens() {
+        assert!(
+            Cli::try_parse_from(["repost", "record-withdrawal", "-0fixture", "0xfake"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["repost", "cancel-withdrawal", "-0fixture"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "repost",
+                "cancel-withdrawal",
+                "-0fixture",
+                "--confirm-not-broadcast"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn local_origin_aliases_require_same_host_and_port() {
+        let check = |actual, host| {
+            let request = Request::post("/api/logout")
+                .header(header::ORIGIN, actual)
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap();
+            valid_write_origin("http://localhost:8080", &request)
+        };
+        assert!(check("http://127.0.0.1:8080", "127.0.0.1:8080"));
+        assert!(check("http://[::1]:8080", "[::1]:8080"));
+        assert!(!check("http://localhost:3000", "localhost:3000"));
+        assert!(!check("http://127.0.0.1:8080", "localhost:8080"));
+        assert!(!check("http://evil.example:8080", "evil.example:8080"));
+    }
+
+    #[test]
+    fn schema_bootstrap_is_idempotent_and_rejects_old_databases() {
+        let conn = Connection::open_in_memory().unwrap();
+        let old = Connection::open_in_memory().unwrap();
+        old.pragma_update(None, "user_version", 1).unwrap();
+        assert!(
+            initialize(&old)
+                .unwrap_err()
+                .to_string()
+                .contains("use a fresh database")
+        );
+        initialize(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO users(id,handle,password_hash) VALUES(1,'new','x')",
+            [],
+        )
+        .unwrap();
+        initialize(&conn).unwrap();
+        let author = user_by_id(&conn, 1).unwrap();
+        assert!(author.payment_chains.is_empty());
+        assert!(author.subscription_amounts.is_empty());
+        assert!(author.comments_enabled);
+    }
+
     #[tokio::test]
     async fn browser_routes_are_embedded_and_writes_require_same_origin() {
         let db = open_database(std::path::Path::new(":memory:")).unwrap();
@@ -404,6 +498,9 @@ mod tests {
             db: Arc::new(Mutex::new(db)),
             payroof: None,
             assets: Arc::new(vec![]),
+            withdrawal_policies: Arc::new(vec![]),
+            site: Arc::default(),
+            moderation: Default::default(),
             origin: Arc::from("https://repost.example"),
             secure: true,
             auth: Arc::new(auth::Limiter::new().unwrap()),
@@ -430,6 +527,25 @@ mod tests {
                     .contains_key(header::STRICT_TRANSPORT_SECURITY)
             );
         }
+        let script = app.clone().oneshot(get("/static/media.js")).await.unwrap();
+        let etag = script.headers()[header::ETAG].to_str().unwrap();
+        assert_eq!(script.headers()[header::CACHE_CONTROL], "public, no-cache");
+        let conditional = app
+            .clone()
+            .oneshot(
+                Request::get("/static/media.js")
+                    .header(header::IF_NONE_MATCH, format!("\"old\", W/{etag}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(conditional.headers()[header::ETAG], etag);
+        assert_eq!(
+            app.clone().oneshot(get("/api/me")).await.unwrap().headers()[header::CACHE_CONTROL],
+            "no-store"
+        );
         assert_eq!(
             app.clone()
                 .oneshot(get("/api/unknown"))

@@ -1,6 +1,6 @@
 services:
   anvil:
-    image: ghcr.io/foundry-rs/foundry:v1.5.1@sha256:3a70bfa9bd2c732a767bb60d12c8770b40e8f9b6cca28efc4b12b1be81c7f28e
+    image: ghcr.io/foundry-rs/foundry:v1.10.1@sha256:477ed6a2574fcec250633915433201994a92dc7476697cda02adf684d9b42092
     entrypoint: ["anvil"]
     command: ["--host", "0.0.0.0", "--chain-id", "31337", "--silent"]
     ports: ["127.0.0.1::8545"]
@@ -31,6 +31,7 @@ services:
       PAYROOF_TOKEN: ${SMOKE_PAYROOF_TOKEN}
       PAYROOF_WEBHOOK_SECRET: ${SMOKE_WEBHOOK_SECRET}
       REPOST_ASSETS: ${SMOKE_ASSETS}
+      REPOST_WITHDRAWALS: ${SMOKE_WITHDRAWALS:-[]}
 
 volumes:
   payroof-data:

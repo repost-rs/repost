@@ -6,6 +6,7 @@ data
 **/.env
 **/.env.*
 **/payroof.local.toml
+/repost.toml
 **/*.db
 **/*.db-*
 **/*.sqlite

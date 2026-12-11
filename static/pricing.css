@@ -1,0 +1,104 @@
+.pricing-control,
+.pricing-chain {
+  min-inline-size: 0;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+
+.pricing-control {
+  padding: .65rem .8rem .8rem;
+  background: var(--wash);
+}
+
+.pricing-legend,
+.pricing-chain-name {
+  max-inline-size: 100%;
+  padding-inline: .3rem;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.pricing-hint,
+.pricing-empty {
+  margin: 0 0 .6rem;
+  color: var(--muted);
+  font-size: .83rem;
+}
+
+.pricing-empty { margin: 0; }
+.pricing-empty:empty { display: none; }
+
+.pricing-network-list,
+.pricing-token-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
+  gap: .5rem;
+}
+
+.pricing-network {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  min-height: 44px;
+  padding: .45rem .65rem;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  cursor: pointer;
+  font-size: .9rem;
+  overflow-wrap: anywhere;
+}
+
+.pricing-network:has(:checked) {
+  border-color: var(--accent);
+  background: var(--accent-wash);
+}
+
+.pricing-network input {
+  flex: none;
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0;
+  accent-color: var(--accent-fill);
+}
+
+.pricing-amount-list { display: grid; gap: .7rem; }
+.pricing-chain { padding: .4rem .6rem .6rem; background: var(--surface); }
+.pricing-chain[hidden],
+.pricing-control[hidden] { display: none; }
+.pricing-chain-name { color: var(--muted); font-size: .83rem; }
+
+.pricing-token {
+  display: grid;
+  align-content: start;
+  gap: .2rem;
+  min-inline-size: 0;
+}
+
+.pricing-token-name {
+  font-size: .88rem;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.pricing-token-id {
+  display: block;
+  color: var(--muted);
+  font: .72rem/1.4 var(--mono);
+}
+
+.pricing-token-input {
+  min-height: 44px;
+  width: 100%;
+  padding: .45rem .55rem;
+  border: 1px solid var(--muted);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--ink);
+  font: 1rem var(--mono);
+}
+
+.pricing-token-input[aria-invalid="true"] { border-color: var(--accent); }
+.pricing-error { color: var(--accent); font-size: .8rem; }
+.pricing-error:empty { display: none; }

@@ -105,6 +105,10 @@ a.date:hover { text-decoration: underline; }
 .embed { display: block; width: 100%; border: 1px solid var(--line); border-radius: 8px; background: var(--wash); }
 iframe.embed, video.embed { aspect-ratio: 16 / 9; }
 img.embed { max-height: 520px; object-fit: contain; }
+.media-card { margin: 0; min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); overflow: hidden; }
+.media-card .embed { border: 0; border-radius: 0; }
+.media-card-controls { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding: 8px 11px; }
+.media-card-controls strong { margin-inline-end: auto; }
 .post-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin: 8px -9px 0; }
 .post-actions .button { padding: 5px 8px; min-height: 38px; }
 .post-actions .icon { width: 16px; height: 16px; }
@@ -123,6 +127,16 @@ img.embed { max-height: 520px; object-fit: contain; }
 .back { margin: 11px 9px 0; }
 .form { display: grid; gap: 14px; }
 .page-form { padding: 0 18px 24px; }
+.settings-section { display: grid; gap: 14px; min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.settings-section h2 { margin: 0; font: 500 1.42rem/1.2 var(--serif); letter-spacing: -.03em; }
+.toggle-field { display: flex; align-items: baseline; gap: 10px; font-size: .87rem; cursor: pointer; }
+.toggle-copy { display: grid; gap: 2px; }
+.toggle-field input, .checkout-option input { accent-color: var(--accent-fill); }
+.checkout-options { display: grid; gap: 7px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.checkout-options legend { margin-bottom: 7px; padding: 0; color: var(--muted); font-size: .87rem; }
+.checkout-option { display: flex; align-items: center; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 7px; cursor: pointer; }
+.checkout-option:has(input:checked) { background: var(--accent-wash); border-color: var(--accent); }
+.checkout-option-text { display: grid; min-width: 0; overflow-wrap: anywhere; }
 .field { display: grid; gap: 5px; min-width: 0; }
 .field[hidden] { display: none; }
 .field > span:first-child { font-weight: 650; font-size: .87rem; }

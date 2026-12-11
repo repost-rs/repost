@@ -4,6 +4,7 @@
 /.env.*
 !/.env.example
 /payroof.local.toml
+/repost.toml
 /data/
 *.db
 *.db-shm
