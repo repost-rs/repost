@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="A social publishing space for work worth passing on.">
+  <title>Repost</title>
+  <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <div id="app" class="shell">
+    <header id="mobile-header" class="mobile-header"></header>
+    <aside id="sidebar" class="sidebar" aria-label="Site"></aside>
+    <main id="content" tabindex="-1" aria-busy="true">
+      <div class="loading">Loading Repost…</div>
+    </main>
+    <aside id="rail" class="rail" aria-label="About Repost"></aside>
+    <nav id="mobile-nav" class="mobile-nav" aria-label="Mobile navigation"></nav>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <noscript>Repost needs JavaScript to load posts and accounts.</noscript>
+</body>
+</html>

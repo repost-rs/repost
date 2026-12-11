@@ -1,0 +1,16 @@
+/target/
+/.agent-logs/
+/.env
+/.env.*
+!/.env.example
+/payroof.local.toml
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+.DS_Store

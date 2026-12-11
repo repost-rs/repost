@@ -1,0 +1,36 @@
+services:
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:v1.5.1@sha256:3a70bfa9bd2c732a767bb60d12c8770b40e8f9b6cca28efc4b12b1be81c7f28e
+    entrypoint: ["anvil"]
+    command: ["--host", "0.0.0.0", "--chain-id", "31337", "--silent"]
+    ports: ["127.0.0.1::8545"]
+  payroof:
+    image: ghcr.io/payroof/payroof:0.4.0@sha256:d21d19001a29550c2666ddb86f926a0f5f1f2c2e7eeb04659c0a7a42261519fd
+    ports:
+      - "127.0.0.1::8080"
+      - "127.0.0.1:${SMOKE_REPOST_PORT}:8081"
+    environment:
+      PAYROOF_ALTCHA_KEY: ${SMOKE_ALTCHA_KEY}
+      PAYROOF_CURSOR_KEY: ${SMOKE_CURSOR_KEY}
+      PAYROOF_MASTER_KEY: ${SMOKE_MASTER_KEY}
+      RUST_LOG: info
+    volumes:
+      - ${SMOKE_PAYROOF_CONFIG}:/etc/payroof/payroof.toml:ro
+      - payroof-data:/data
+  repost:
+    build:
+      context: ..
+    # Repost allows cleartext Payroof URLs only on loopback.
+    network_mode: "service:payroof"
+    environment:
+      REPOST_ORIGIN: http://127.0.0.1:${SMOKE_REPOST_PORT}
+      REPOST_LISTEN: 0.0.0.0:8081
+      REPOST_DATABASE: /data/repost-smoke.sqlite
+      PAYROOF_URL: http://127.0.0.1:8080
+      PAYROOF_PROJECT: repost-smoke
+      PAYROOF_TOKEN: ${SMOKE_PAYROOF_TOKEN}
+      PAYROOF_WEBHOOK_SECRET: ${SMOKE_WEBHOOK_SECRET}
+      REPOST_ASSETS: ${SMOKE_ASSETS}
+
+volumes:
+  payroof-data:
