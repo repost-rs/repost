@@ -78,8 +78,8 @@ def wait_for(description, check, seconds=45, interval=0.5):
     last = None
     while time.monotonic() < deadline:
         try:
-            if check():
-                return
+            if result := check():
+                return result
         except (RuntimeError, OSError) as error:
             last = error
         time.sleep(interval)
@@ -94,8 +94,12 @@ def rpc(client, method, *params):
 
 def send(client, **transaction):
     tx = rpc(client, "eth_sendTransaction", transaction)
-    receipt = rpc(client, "eth_getTransactionReceipt", tx)
-    require(receipt and receipt["status"] == "0x1", f"Anvil transaction did not succeed: {tx}")
+    receipt = wait_for(
+        f"Anvil transaction receipt {tx}",
+        lambda: rpc(client, "eth_getTransactionReceipt", tx),
+        seconds=10, interval=0.2,
+    )
+    require(receipt["status"] == "0x1", f"Anvil transaction reverted: {tx}")
     return receipt
 
 
@@ -173,7 +177,9 @@ def create_project(payroof):
 
 class Stack:
     def __init__(self, workdir, port):
-        self.project = workdir.name
+        # tempfile's suffix can contain underscores. Compose permits them in
+        # project names, but its auto-generated image reference does not.
+        self.project = workdir.name.replace("_", "-")
         self.command = [
             "docker", "compose", "-f", str(SCRIPTS / "compose.smoke.yaml"), "-p", self.project,
         ]
