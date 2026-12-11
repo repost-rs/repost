@@ -1,12 +1,13 @@
 (() => {
   const storageKey = "repost-appearance";
-  const defaults = { theme: "system", accent: "terracotta", textSize: "standard", density: "comfortable" };
+  const defaults = { theme: "system", accent: "terracotta", font: "editorial", textSize: "standard", density: "comfortable" };
   const choices = {
     theme: [["system", "System"], ["light", "Light"], ["dark", "Dark"]],
     accent: [
       ["terracotta", "Terracotta"], ["neutral", "Neutral"], ["blue", "Blue"],
       ["violet", "Violet"], ["teal", "Teal"], ["rose", "Rose"],
     ],
+    font: [["editorial", "Editorial"], ["sans", "Sans serif"], ["serif", "Serif"], ["mono", "Monospace"]],
     textSize: [["standard", "Standard"], ["large", "Large"], ["extra-large", "Extra large"]],
     density: [["comfortable", "Comfortable"], ["compact", "Compact"]],
   };
@@ -33,6 +34,7 @@
     if (settings.theme === "system") delete dataset.theme;
     else dataset.theme = settings.theme;
     dataset.accent = settings.accent;
+    dataset.font = settings.font;
     dataset.textSize = settings.textSize;
     dataset.density = settings.density;
   }
@@ -49,8 +51,10 @@
 
   function save() {
     apply();
-    try { localStorage.setItem(storageKey, JSON.stringify(settings)); }
-    catch { /* Preferences still work for the current page. */ }
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(settings));
+      return true;
+    } catch { return false; }
   }
 
   function element(tag, className, text) {
@@ -62,7 +66,7 @@
 
   function panel() {
     const id = `repost-appearance-${++panelCount}`;
-    const root = element("section", "appearance page-form");
+    const root = element("section", "appearance workspace-card");
     root.setAttribute("aria-labelledby", id);
     const heading = element("h2", "appearance-heading", "Appearance");
     heading.id = id;
@@ -87,8 +91,7 @@
         input.addEventListener("change", () => {
           if (!input.checked) return;
           settings[key] = value;
-          save();
-          status.textContent = "";
+          status.textContent = save() ? "" : "Browser storage is unavailable. Changes apply to this page only.";
         });
         controls.push([key, input]);
         option.append(input);
@@ -98,6 +101,12 @@
           swatch.setAttribute("aria-hidden", "true");
           option.append(swatch);
         }
+        if (key === "font") {
+          const sample = element("span", "appearance-font-sample", "Aa");
+          sample.dataset.sampleFont = value;
+          sample.setAttribute("aria-hidden", "true");
+          option.append(sample);
+        }
         option.append(element("span", "", label));
         options.append(option);
       }
@@ -106,29 +115,31 @@
     }
 
     const preview = element("div", "appearance-preview");
-    preview.setAttribute("aria-hidden", "true");
     preview.append(element("span", "eyebrow", "Live preview"),
-      element("p", "", "A little room for good stories."));
+      element("p", "", "A little room for good stories."),
+      element("span", "hint", "The same type carries from the feed to the editor."));
 
     const reset = element("button", "button", "Reset appearance");
     reset.type = "button";
     reset.addEventListener("click", () => {
       settings = { ...defaults };
-      save();
+      const saved = save();
       for (const [key, input] of controls) input.checked = settings[key] === input.value;
-      status.textContent = "Appearance restored to defaults.";
+      status.textContent = saved ? "Appearance restored to defaults."
+        : "Defaults restored for this page. Browser storage is unavailable.";
     });
     const footer = element("div", "appearance-footer");
     footer.append(reset, status);
 
-    const card = element("div", "appearance-card");
-    card.append(heading, element("p", "appearance-intro", "Make it yours. Changes apply immediately on this device."),
+    const controlsPanel = element("div", "appearance-controls");
+    controlsPanel.append(
       group("theme", "Theme", "System follows your device’s light or dark setting."),
       group("accent", "Accent color", "Used for links, buttons, and highlights."),
+      group("font", "Font", "Editorial pairs serif reading and writing with a sans serif interface."),
       group("textSize", "Text size", "Adjust the size of text across Repost."),
-      group("density", "Feed spacing", "Compact fits more posts on screen without shrinking the text."),
-      preview, footer);
-    root.append(card);
+      group("density", "Feed spacing", "Compact fits more posts on screen without shrinking the text."));
+    root.append(heading, element("p", "workspace-description", "Changes apply immediately and are saved in this browser."),
+      controlsPanel, preview, footer);
     return root;
   }
 

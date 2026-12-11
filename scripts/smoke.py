@@ -111,7 +111,7 @@ def token_bytecode():
 
 
 def write_payroof_config(path, token_id, origin):
-    path.write_text(f"""\
+    config = f"""\
 bind = "0.0.0.0:8080"
 origin = "{origin}"
 database = "sqlite:///data/payroof.sqlite"
@@ -130,13 +130,16 @@ id = "{ETH}"
 kind = "native"
 symbol = "ETH"
 decimals = 18
-
+"""
+    if token_id:
+        config += f"""
 [[chains.assets]]
 id = "{token_id}"
 kind = "erc20"
 symbol = "SMOKE"
 decimals = 6
-""")
+"""
+    path.write_text(config)
     path.chmod(0o644)  # The official image runs as an unprivileged user.
 
 
@@ -183,8 +186,11 @@ class Stack:
         # tempfile's suffix can contain underscores. Compose permits them in
         # project names, but its auto-generated image reference does not.
         self.project = workdir.name.replace("_", "-")
+        env_file = workdir / "empty.env"
+        env_file.touch()  # Ignore any unrelated repository .env.
         self.command = [
-            "docker", "compose", "-f", str(SCRIPTS / "compose.smoke.yaml"), "-p", self.project,
+            "docker", "compose", "--env-file", str(env_file),
+            "-f", str(SCRIPTS / "compose.smoke.yaml"), "-p", self.project,
         ]
         self.log = ROOT / ".agent-logs" / f"{self.project}.log"
         self.config = workdir / "payroof.toml"
@@ -196,9 +202,10 @@ class Stack:
             "SMOKE_MASTER_KEY": secrets.token_hex(32),
             "SMOKE_PAYROOF_TOKEN": "",
             "SMOKE_WEBHOOK_SECRET": "",
-            "SMOKE_ASSETS": "[]",
-            "SMOKE_WITHDRAWALS": "[]",
         }
+        # Do not import a host catalog, particularly for interactive testing.
+        self.env.pop("REPOST_ASSETS", None)
+        self.env.pop("REPOST_WITHDRAWALS", None)
 
     def compose(self, *args):
         with self.log.open("a") as log:
@@ -360,29 +367,32 @@ def withdraw(stack, anvil, browser, sender, recipient, *, asset, gross, network_
     print(f"{asset}: withdrew {net} base units in {tx_hash}", flush=True)
 
 
-def smoke(stack, origin):
+def start(stack, origin, *, interactive):
     stack.config.touch()
     stack.compose("up", "-d", "anvil")
     anvil = Client(stack.origin("anvil", 8545))
     wait_for("Anvil chain 31337", lambda: rpc(anvil, "eth_chainId") == hex(31337))
-    sender, author_payout, referrer_payout, *_ = [a.lower() for a in rpc(anvil, "eth_accounts")]
-    token = send(anvil, **{"from": sender}, data=token_bytecode())["contractAddress"].lower()
-    token_id = f"{CHAIN}/erc20:{token}"
+    accounts = [a.lower() for a in rpc(anvil, "eth_accounts")]
+    token = token_id = None
+    if not interactive:
+        token = send(anvil, **{"from": accounts[0]}, data=token_bytecode())["contractAddress"].lower()
+        token_id = f"{CHAIN}/erc20:{token}"
 
     write_payroof_config(stack.config, token_id, "http://payroof:8080")
     stack.compose("up", "-d", "payroof")
     payroof = Client(stack.origin("payroof", 8080))
     wait_for("Payroof scanner and delivery readiness", lambda: payroof.get("/readyz")["ready"])
     stack.env["SMOKE_PAYROOF_TOKEN"] = create_project(payroof)
-    stack.env["SMOKE_ASSETS"] = json.dumps([
-        {"id": ETH, "label": "ETH", "chain": CHAIN, "decimals": 18},
-        {"id": token_id, "label": "SMOKE", "chain": CHAIN, "decimals": 6},
-        {"id": "eip155:8453/slip44:60", "label": "ETH", "chain": "eip155:8453", "decimals": 18},
-    ])
-    stack.env["SMOKE_WITHDRAWALS"] = json.dumps([
-        {"asset": ETH, "minimum": str(ETH_AMOUNT), "service_fee_bps": WITHDRAWAL_BPS, "network_fee": str(ETH_NETWORK_FEE)},
-        {"asset": token_id, "minimum": "1000000", "service_fee_bps": WITHDRAWAL_BPS, "network_fee": str(TOKEN_NETWORK_FEE)},
-    ])
+    if not interactive:
+        stack.env["REPOST_ASSETS"] = json.dumps([
+            {"id": ETH, "label": "ETH", "chain": CHAIN, "decimals": 18},
+            {"id": token_id, "label": "SMOKE", "chain": CHAIN, "decimals": 6},
+            {"id": "eip155:8453/slip44:60", "label": "ETH", "chain": "eip155:8453", "decimals": 18},
+        ])
+        stack.env["REPOST_WITHDRAWALS"] = json.dumps([
+            {"asset": ETH, "minimum": str(ETH_AMOUNT), "service_fee_bps": WITHDRAWAL_BPS, "network_fee": str(ETH_NETWORK_FEE)},
+            {"asset": token_id, "minimum": "1000000", "service_fee_bps": WITHDRAWAL_BPS, "network_fee": str(TOKEN_NETWORK_FEE)},
+        ])
     webhook = payroof.post(f"/v1/projects/{PROJECT}/webhooks", {
         "url": "http://127.0.0.1:8081/api/payroof",
         "events": ["confirmed"],
@@ -391,6 +401,30 @@ def smoke(stack, origin):
     stack.compose("up", "-d", "--build", "repost")
     repost = Client(origin)
     wait_for("Repost HTTP server", lambda: repost.request("GET", "/healthz", plain=True).strip() == "ok")
+    return repost, payroof, anvil, accounts, token, token_id
+
+
+def serve(stack, origin):
+    repost, _, anvil, accounts, _, _ = start(stack, origin, interactive=True)
+    require([asset["id"] for asset in repost.get("/api/assets")] == [ETH],
+            "interactive Repost did not offer its default Anvil ETH")
+    print(
+        f"Repost: {origin}\n"
+        f"Anvil chain: 31337\n"
+        f"Anvil RPC: {anvil.origin}\n"
+        f"Funded test sender: {accounts[0]}\n"
+        f"Author test payout address: {accounts[1]}\n"
+        "Press Enter or Ctrl-C to stop and discard the stack.", flush=True,
+    )
+    try:
+        input()
+    except EOFError:
+        pass
+
+
+def smoke(stack, origin):
+    repost, payroof, anvil, accounts, token, token_id = start(stack, origin, interactive=False)
+    sender, author_payout, referrer_payout, *_ = accounts
 
     author_handle = "smokeauthor"
     author = account(Client(origin, browser=True), author_handle, author_payout, ETH_AMOUNT)
@@ -459,18 +493,25 @@ def smoke(stack, origin):
     withdraw(stack, anvil, author, sender, author_payout, asset=token_id,
              gross=TOKEN_AMOUNT * (10_000 - BPS) // 10_000, network_fee=TOKEN_NETWORK_FEE, token=token)
     public_slug = author.post("/api/posts", {"body": "Open discussion."})["slug"]
+    require(len(public_slug) == 20 and public_slug.isascii() and public_slug.isalnum(),
+            "new post URL is not a 20-character alphanumeric ID")
     thread = f"/api/posts/{public_slug}/comments"
     comment = buyer.post(thread, {"body": "First public comment."})
+    reply = author.post(thread, {"body": "Thanks for reading!", "reply_to_id": comment["id"]})
+    require(reply["reply_to"]["id"] == comment["id"], "reply lost its parent")
     closed = author.request("PUT", f"{thread}/settings", {"enabled": False})
     require(not closed["accepting_comments"], "author could not close their post discussion")
     view = repost.get(thread)
-    require(not view["accepting_comments"] and view["comments"][0]["id"] == comment["id"],
-            "closing a thread hid previous comments")
+    require(not view["accepting_comments"] and
+            [row["id"] for row in view["comments"]] == [reply["id"], comment["id"]],
+            "closing a thread hid previous comments or replies")
     author.request("PUT", "/api/settings", personal | {"withdrawal_minimums": [], "comments_enabled": False})
     reopened = author.request("PUT", f"{thread}/settings", {"enabled": True})
     require(reopened["enabled"] and not reopened["accepting_comments"], "account-wide closure was ignored")
     author.request("DELETE", f"{thread}/{comment['id']}")
-    require(not repost.get(thread)["comments"], "author could not moderate someone else's comment")
+    remaining = repost.get(thread)["comments"]
+    require([row["id"] for row in remaining] == [reply["id"]] and remaining[0]["reply_to"]["author"] is None,
+            "moderation should remove the comment and preserve its reply")
 
 
 def preflight(port):
@@ -496,6 +537,7 @@ def preflight(port):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repost-port", type=int, default=18081, help="loopback port (default: 18081)")
+    parser.add_argument("--serve", action="store_true", help="leave a disposable Anvil ETH stack open for manual testing")
     args = parser.parse_args()
     preflight(args.repost_port)
 
@@ -506,7 +548,11 @@ def main():
         stack = Stack(Path(directory), args.repost_port)
         print(f"Smoke logs: {stack.log}", flush=True)
         try:
-            smoke(stack, f"http://127.0.0.1:{args.repost_port}")
+            run = serve if args.serve else smoke
+            run(stack, f"http://127.0.0.1:{args.repost_port}")
+        except KeyboardInterrupt:
+            if not args.serve:
+                raise
         except BaseException as error:
             with stack.log.open("a") as log:
                 print(f"\n{type(error).__name__}: {error}", file=log)
@@ -524,7 +570,8 @@ def main():
                     print(error, file=sys.stderr)
             else:
                 require(not cleanup_errors, "\n".join(cleanup_errors))
-    print("PASS: ETH/ERC-20 payments, unlocks, referral credits, and real fee-adjusted withdrawals")
+    if not args.serve:
+        print("PASS: ETH/ERC-20 payments, unlocks, referral credits, and real fee-adjusted withdrawals")
 
 
 if __name__ == "__main__":

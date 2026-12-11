@@ -43,6 +43,7 @@ const profileURL = (handle) => `/u/${segment(handle)}`;
 const postURL = (slug) => `/${segment(slug)}`;
 const postAPI = (slug) => `/api/posts/${segment(slug)}`;
 const userAPI = (handle) => `/api/users/${segment(handle)}`;
+const settingsURL = (section = "appearance") => section === "appearance" ? "/?view=settings" : `/?view=settings&section=${section}`;
 const offersSubscription = (account) => Boolean(account.subscription_amounts?.length);
 
 function element(tag, className, text) {
@@ -191,7 +192,8 @@ function getRoute() {
   const pathname = location.pathname;
   if (pathname === "/") {
     const view = query.get("view");
-    if (["settings", "compose", "earnings"].includes(view)) return { page: view };
+    if (view === "settings") return { page: view, section: query.get("section") };
+    if (["compose", "earnings"].includes(view)) return { page: view };
     return { page: "feed", following: query.get("following") === "true" };
   }
   try {
@@ -248,6 +250,8 @@ async function render() {
   const version = ++renderVersion;
   const route = getRoute();
   renderChrome(route);
+  if (["compose", "settings"].includes(route.page)) main.dataset.workspace = route.page;
+  else delete main.dataset.workspace;
   main.setAttribute("aria-busy", "true");
   main.replaceChildren(element("div", "loading", "Loading…"));
   let page;
@@ -257,7 +261,7 @@ async function render() {
       case "profile": page = await profile(route.value); break;
       case "post": page = await postPage(route.value); break;
       case "compose": page = await compose(); break;
-      case "settings": page = await settings(); break;
+      case "settings": page = await settings(route.section); break;
       case "earnings": page = await earnings(); break;
       default: page = ["Not found", heading("Not found"), empty("Nothing here", "That page doesn't exist.", link("/", "Go to Discover", "button"))];
     }
@@ -316,7 +320,7 @@ async function profile(handle) {
   if (user.bio) header.append(element("p", "profile-bio", user.bio));
   const actions = group("actions");
   if (own) {
-    actions.append(link("/?view=settings", "Edit profile", "button", "settings"), link("/?view=earnings", "Earnings", "button", "wallet"));
+    actions.append(link(settingsURL("profile"), "Edit profile", "button", "settings"), link("/?view=earnings", "Earnings", "button", "wallet"));
   } else {
     let following = Boolean(data.following);
     const toggle = button(following ? "Following" : "Follow", async () => {
@@ -544,7 +548,7 @@ function selectedChains(account, catalog) {
 }
 
 async function compose() {
-  const header = heading("Write a post", "Compose", "Start with an idea. Add media or choose who can read it when you’re ready.", true);
+  const header = heading("Write a post", "Writer’s desk", "Draft your post, preview it, then choose who can read it.", true);
   if (!me) return ["Compose", header, gate("Sign in to publish", "Create an account or sign in to share something new.")];
   const account = me;
   const editor = window.RepostEditor.create({ handle: account.handle, renderBody: postBody, mediaURL, maxLength: 4_000 });
@@ -552,22 +556,32 @@ async function compose() {
   const chains = selectedChains(account, catalog);
   const hasSubscription = offersSubscription(account);
   const canPrice = Boolean(account.payout_address && chains.length);
-  const choices = [["free", "Public · free"]];
+  const choices = [["free", "Public"]];
   if (hasSubscription) choices.push(["subscribers", "Subscribers only"]);
   if (canPrice) choices.push(["paid", "Paid unlock"]);
   const access = select("access", choices);
   const amount = pricing.amounts(catalog, [], { legend: "Unlock prices", description: "Enter prices in the tokens readers can use for this post. Blank tokens won’t be offered." });
   amount.setChains(chains);
   const priceField = group("post-price-area", amount.node);
-  const updatePrice = () => { priceField.hidden = access.value !== "paid"; };
+  const accessHelp = element("p", "workspace-description");
+  accessHelp.id = "compose-access-help";
+  access.setAttribute("aria-describedby", accessHelp.id);
+  const updatePrice = () => {
+    priceField.hidden = access.value !== "paid";
+    accessHelp.textContent = {
+      free: "Anyone can read this post. Readers must sign in to comment.",
+      subscribers: "Only readers with an active subscription can read this post.",
+      paid: "Readers can unlock just this post. Active subscribers already have access.",
+    }[access.value];
+  };
   access.addEventListener("change", updatePrice);
   updatePrice();
-  const publishing = group("settings-section",
-    element("h2", "", "Publishing"),
-    field("Who can read this?", access, "Active subscribers can read your paid posts."),
-    checkbox("comments_enabled", true, "Allow comments on this post", account.comments_enabled
-      ? "Readers with access can join the discussion." : "Comments are paused for all of your posts in Settings."),
-    !canPrice ? group("hint", "To sell individual posts, ", link("/?view=settings", "set up payments", "text-link"), ".") : "",
+  const publishing = workspaceCard("Publishing", "Choose your audience and whether readers can respond.",
+    group("publish-options",
+      group("publish-audience", field("Who can read this?", access), accessHelp,
+        !canPrice ? group("hint", "To sell individual posts, ", link(settingsURL("payments"), "set up payments", "text-link"), ".") : ""),
+      checkbox("comments_enabled", true, "Allow comments on this post", account.comments_enabled
+        ? "Readers with access can join the discussion." : "The account-wide pause in Settings takes precedence.")),
     priceField);
   const form = makeForm("Publish post", [
     editor.node, publishing,
@@ -582,18 +596,85 @@ async function compose() {
     editor.clear();
     notify("Post published.");
     navigate(postURL(post.slug));
-  }, "form page-form");
+  }, "form workspace-form compose-form");
   return ["Compose", header, form];
 }
 
-async function settings() {
-  const header = heading("Settings", "Account", "Make Repost yours. Manage your appearance, profile and how you get paid.", true);
-  const appearance = group("page-form", window.RepostAppearance.panel());
-  if (!me) return ["Settings", header, appearance, gate("Sign in to edit your profile", "Appearance is saved on this device.")];
+function workspaceCard(title, description, ...children) {
+  const card = element("section", "workspace-card");
+  card.append(element("h2", "", title), element("p", "workspace-description", description), ...children);
+  return card;
+}
+
+let settingsSaving = false;
+
+function accountSettingsForm(account, label, title, description, fields, read) {
+  return workspaceCard(title, description, makeForm(label, fields, async (data) => {
+    const currentAccount = me;
+    if (currentAccount?.handle !== account.handle) throw new Error("Sign in again to save these settings.");
+    if (settingsSaving) throw new Error("Another settings update is still saving. Try again in a moment.");
+    // The API requires these account fields even when saving a different section.
+    const changes = { bio: currentAccount.bio, commission_bps: currentAccount.commission_bps,
+      payout_address: currentAccount.payout_address, ...read(data) };
+    settingsSaving = true;
+    try {
+      const result = await api("/api/settings", "PUT", changes);
+      if (me === currentAccount) me = result;
+      notify("Settings saved.");
+    } finally {
+      settingsSaving = false;
+    }
+  }, "form workspace-form"));
+}
+
+async function settings(requestedSection) {
+  const destinations = [
+    ["appearance", "Appearance", "settings"],
+    ["profile", "Profile", "user"],
+    ["discussion", "Discussion", "message"],
+    ["payments", "Payments", "wallet"],
+    ["withdrawals", "Withdrawals", "share"],
+  ];
+  const section = destinations.some(([id]) => id === requestedSection) ? requestedSection : "appearance";
+  const header = heading("Settings", "Preferences", "Personalize your browser or manage your account.", true);
+  const nav = element("nav", "settings-nav");
+  nav.setAttribute("aria-label", "Settings sections");
+  for (const [id, label, glyph] of destinations) {
+    if (!me && !["appearance", "profile", section].includes(id)) continue;
+    nav.append(current(link(settingsURL(id), label, "nav-item", glyph), id === section));
+  }
+  const content = group("settings-content");
+  const layout = group("settings-layout", nav, content);
   const account = me;
-  const [catalog, withdrawalPolicies] = await Promise.all([
-    loadAssets().catch(() => []), api("/api/withdrawal-policies").catch(() => []),
-  ]);
+  if (section === "appearance") {
+    content.append(window.RepostAppearance.panel());
+  } else if (!account) {
+    content.append(workspaceCard("Sign in to manage your account", "Appearance preferences don’t require an account.",
+      group("actions", button("Sign in", () => auth(), { className: "button primary" }))));
+  } else if (section === "profile") {
+    content.append(accountSettingsForm(account, "Save profile", "Public profile", `This information appears on @${account.handle}’s profile.`,
+      [field("Bio", textarea("bio", account.bio), "Tell readers a little about yourself.")], (data) => ({ bio: data.get("bio").trim() })),
+    group("actions settings-account-actions", link(profileURL(account.handle), "View profile", "button", "user"),
+      button("Sign out", signOut, { glyph: "logout" })));
+  } else if (section === "discussion") {
+    content.append(accountSettingsForm(account, "Save discussion settings", "Discussion", "Manage the default for all of your posts.",
+      [checkbox("comments_enabled", account.comments_enabled, "Allow new comments across all my posts",
+        "Turn off to pause discussions without deleting comments. You can also close comments on individual posts.")],
+      (data) => ({ comments_enabled: data.has("comments_enabled") })));
+  } else {
+    try {
+      content.append(section === "payments" ? await paymentSettings(account) : await withdrawalSettings(account));
+    } catch (error) {
+      content.append(workspaceCard("Couldn’t load these settings", error.message,
+        group("actions", button("Try again", () => void render()))));
+    }
+  }
+  const sectionTitle = destinations.find(([id]) => id === section)[1];
+  return [`Settings · ${sectionTitle}`, header, layout];
+}
+
+async function paymentSettings(account) {
+  const catalog = await loadAssets();
   const commission = input("text", "commission", (account.commission_bps / 100).toFixed(2));
   commission.inputMode = "decimal";
   commission.required = true;
@@ -607,42 +688,35 @@ async function settings() {
   });
   prices.setChains(network.value());
   network.onChange(() => prices.setChains(network.value()));
-  const withdrawalAssets = catalog.filter((asset) => withdrawalPolicies.some((policy) => policy.asset === asset.id));
-  const withdrawalMinimums = pricing.amounts(withdrawalAssets, account.withdrawal_minimums ?? [], {
+  return accountSettingsForm(account, "Save payments", "Payments", "Set up paid posts and subscriptions.",
+    [field("Payout address", payout, "Use an EVM wallet you control on the networks you select."),
+      network.node, prices.node, field("Repost commission (%)", commission, "Share 1–50% of an attributed sale with the referrer.")],
+    (data) => {
+      const bps = hundredths(data.get("commission"), "a percentage");
+      if (bps < 100 || bps > 5000) throw new Error("Enter a commission between 1% and 50%.");
+      const changes = { commission_bps: bps, payout_address: data.get("payout_address").trim() };
+      if (catalog.length) {
+        changes.payment_chains = network.value();
+        changes.subscription_amounts = prices.value();
+      }
+      return changes;
+    });
+}
+
+async function withdrawalSettings(account) {
+  const [catalog, policies] = await Promise.all([loadAssets(), api("/api/withdrawal-policies")]);
+  const assets = catalog.filter((asset) => policies.some((policy) => policy.asset === asset.id));
+  const earningsLink = link("/?view=earnings", "View earnings", "button", "wallet");
+  if (!assets.length) return workspaceCard("Withdrawals", "This instance doesn’t have any withdrawal policies configured.",
+    group("actions", earningsLink));
+  const minimums = pricing.amounts(assets, account.withdrawal_minimums ?? [], {
     legend: "Personal withdrawal minimums",
-    description: "Optional. Set a higher minimum in each token, or leave it blank to use the platform minimum.",
+    description: "Set a higher minimum in each token or leave it blank to use the platform minimum.",
   });
-  const form = makeForm("Save account settings", [
-    group("settings-section", element("h2", "", "Public profile"), field("Bio", textarea("bio", account.bio))),
-    group("settings-section", element("h2", "", "Discussion"),
-      checkbox("comments_enabled", account.comments_enabled, "Allow new comments across all my posts",
-        "Turn off to pause discussions without deleting comments. Individual posts can still be closed separately.")),
-    group("settings-section", element("h2", "", "Payments"),
-      field("Payout address", payout, "Use an EVM wallet you control on the networks you select."),
-      network.node, prices.node,
-      field("Repost commission (%)", commission, "Share 1–50% of an attributed sale with the referrer.")),
-    withdrawalAssets.length ? group("settings-section", element("h2", "", "Withdrawals"), withdrawalMinimums.node) : "",
-  ], async (data) => {
-    const bps = hundredths(data.get("commission"), "a percentage");
-    if (bps < 100 || bps > 5000) throw new Error("Enter a commission between 1% and 50%.");
-    const changes = {
-      bio: data.get("bio").trim(),
-      comments_enabled: data.has("comments_enabled"),
-      commission_bps: bps,
-      payout_address: data.get("payout_address").trim(),
-    };
-    if (catalog.length) {
-      changes.payment_chains = network.value();
-      changes.subscription_amounts = prices.value();
-    }
-    if (withdrawalAssets.length) changes.withdrawal_minimums = withdrawalMinimums.value();
-    const result = await api("/api/settings", "PUT", changes);
-    if (me === account && result?.handle) me = result;
-    notify("Settings saved.");
-    if (form.isConnected) void render();
-  }, "form page-form");
-  return ["Settings", header, appearance, form,
-    group("page-form actions", link("/?view=earnings", "Earnings", "button", "wallet"), button("Sign out", signOut, { glyph: "logout" }))];
+  const panel = accountSettingsForm(account, "Save withdrawal minimums", "Withdrawals", "Choose when balances become eligible for withdrawal.",
+    [minimums.node], () => ({ withdrawal_minimums: minimums.value() }));
+  panel.querySelector(".actions").append(earningsLink);
+  return panel;
 }
 
 async function editPostPrices(post, slug) {
@@ -653,7 +727,7 @@ async function editPostPrices(post, slug) {
     const chains = selectedChains(me, catalog);
     if (!me.payout_address || !chains.length) {
       showModal("Post prices", element("p", "muted", "Choose a payout address and at least one accepted network in Settings."),
-        link("/?view=settings", "Open settings", "button primary"));
+        link(settingsURL("payments"), "Open payment settings", "button primary"));
       return;
     }
     const prices = pricing.amounts(catalog, post.payment_amounts, {

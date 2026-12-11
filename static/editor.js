@@ -41,7 +41,11 @@
     const storageKey = handle ? `repost-draft:${handle}` : null;
     const hasLimit = Number.isInteger(maxLength) && maxLength > 0;
     const node = element("div", "editor");
-    const writing = element("div", "editor-writing");
+    const writing = element("section", "editor-writing");
+    const writingHead = element("div", "editor-head");
+    const writingTitle = element("h2", "", "Draft");
+    writingTitle.id = `${prefix}-writing`;
+    writing.setAttribute("aria-labelledby", writingTitle.id);
     const field = element("div", "field");
     const body = element("textarea", "compose-body");
     body.id = `${prefix}-body`;
@@ -49,14 +53,14 @@
     body.required = true;
     body.placeholder = "What’s worth passing on?";
     if (hasLimit) body.maxLength = maxLength;
-    const bodyLabel = element("label", "", "Post");
+    const bodyLabel = element("label", "visually-hidden", "Post");
     bodyLabel.htmlFor = body.id;
-    const help = element("span", "hint", "Plain text only. Paste links or add media by URL.");
+    const help = element("p", "editor-help hint", "Plain text · Paste links or add media by URL.");
     help.id = `${prefix}-help`;
     const count = element("span", "editor-count");
     count.id = `${prefix}-count`;
     body.setAttribute("aria-describedby", `${help.id} ${count.id}`);
-    field.append(bodyLabel, body, help);
+    field.append(bodyLabel, body);
 
     const footer = element("div", "editor-footer");
     const draft = element("span", "hint editor-draft");
@@ -94,18 +98,19 @@
     panel.append(mediaField, mediaError, mediaActions);
 
     let mode;
-    const image = button("Add image", () => openPanel("image"));
-    const video = button("Add video", () => openPanel("video"));
+    const toggleMedia = (nextMode) => mode === nextMode ? closePanel(true) : openPanel(nextMode);
+    const image = button("Add image", () => toggleMedia("image"));
+    const video = button("Add video", () => toggleMedia("video"));
     const tools = { image, video };
     for (const control of Object.values(tools)) {
       control.setAttribute("aria-controls", panel.id);
       control.setAttribute("aria-expanded", "false");
       toolbar.append(control);
     }
-    writing.append(field, footer, toolbar, panel);
-
     const preview = element("section", "editor-preview");
-    const previewHead = element("div", "editor-preview-head");
+    preview.id = `${prefix}-reader`;
+    preview.tabIndex = -1;
+    const previewHead = element("div", "editor-head");
     const previewTitle = element("h2", "", "Live preview");
     previewTitle.id = `${prefix}-preview`;
     preview.setAttribute("aria-labelledby", previewTitle.id);
@@ -118,9 +123,28 @@
     });
     loadMedia.setAttribute("aria-controls", previewContent.id);
     previewMedia.append(loadMedia, element("span", "hint", "Connects to third-party media providers."));
-    previewHead.append(element("p", "eyebrow", "Reader view"), previewTitle);
-    preview.append(previewHead, previewContent, previewMedia);
+    const wide = window.matchMedia("(min-width: 56rem)");
+    const backToDraft = button("Back to draft", () => body.focus(), "button quiet editor-back-to-draft");
+    previewHead.append(previewTitle, backToDraft);
+    const previewHelp = element("p", "editor-help hint", "See how your text and links will look to readers.");
+    const previewToggle = button("", () => {
+      showPreview(preview.hidden);
+      if (!preview.hidden && !wide.matches) preview.focus();
+    });
+    previewToggle.setAttribute("aria-controls", preview.id);
+    writingHead.append(writingTitle, previewToggle);
+    writing.append(writingHead, help, toolbar, panel, field, footer);
+    preview.append(previewHead, previewHelp, previewContent, previewMedia);
     node.append(writing, preview);
+
+    function showPreview(visible) {
+      preview.hidden = !visible;
+      node.classList.toggle("editor-with-preview", visible);
+      previewToggle.textContent = visible ? "Hide preview" : "Show preview";
+      previewToggle.setAttribute("aria-expanded", String(visible));
+      if (visible) refreshPreview();
+      else previewContent.replaceChildren();
+    }
 
     function draftStatus(message) {
       if (draft.textContent !== message) draft.textContent = message;
@@ -155,8 +179,9 @@
         ? `${number.format(length)} / ${number.format(maxLength)} characters`
         : `${number.format(length)} ${length === 1 ? "character" : "characters"}`;
       count.classList.toggle("editor-count-over", tooLong);
-      body.setCustomValidity(tooLong ? `Shorten the post to ${number.format(maxLength)} characters or fewer.` : "");
-      refreshPreview();
+      body.setCustomValidity(tooLong ? `Shorten the post to ${number.format(maxLength)} characters or fewer.`
+        : length && !body.value.trim() ? "Write something before publishing." : "");
+      if (!preview.hidden) refreshPreview();
     }
 
     function setMediaError(message = "") {
@@ -242,11 +267,13 @@
     if (storageKey) {
       try {
         body.value = window.localStorage.getItem(storageKey) || "";
+        body.setSelectionRange(body.value.length, body.value.length);
         draftStatus(body.value ? "Draft recovered from this device" : "Drafts stay on this device");
       } catch {
         draftStatus("Local draft storage is unavailable");
       }
     }
+    showPreview(wide.matches);
     refresh();
     return {
       node,

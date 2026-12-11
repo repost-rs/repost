@@ -10,6 +10,11 @@ python3 scripts/smoke.py
 python3 scripts/smoke.py --repost-port 18082
 ```
 
+For manual browser testing instead, run `python3 scripts/smoke.py --serve`.
+This starts the same pinned services with ETH only, using Repost's default
+Anvil catalog. Follow the [local testing guide](../README.md#test-locally-with-anvil)
+to make a payment. Press Enter or Ctrl-C to clean up the disposable stack.
+
 This builds the repository's Dockerfile and runs Payroof 0.4.0 and Foundry Anvil
 1.10.1 from pinned upstream images. The script deploys a six-decimal transfer
 fixture on chain `31337`, starts Payroof in development mode, solves ALTCHA to

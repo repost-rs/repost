@@ -48,6 +48,9 @@ struct Cli {
     /// Payroof API base URL.
     #[arg(long, env = "PAYROOF_URL")]
     payroof_url: Option<String>,
+    /// Enable blockchain payments when Payroof is configured.
+    #[arg(long, env = "REPOST_BLOCKCHAIN_ENABLED", action = clap::ArgAction::Set)]
+    blockchain_enabled: Option<bool>,
     /// Tracing filter, such as "info" or "repost=debug".
     #[arg(long, env = "RUST_LOG")]
     log: Option<String>,
@@ -208,12 +211,19 @@ fn touch(
 fn initialize(conn: &Connection) -> anyhow::Result<()> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;
-    const SCHEMA_VERSION: i64 = 5;
+    const SCHEMA_VERSION: i64 = 6;
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match version {
         0 => {
             tx.execute_batch(include_str!("schema.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        5 => {
+            tx.execute_batch(
+                "ALTER TABLE post_comments ADD COLUMN reply_to_id INTEGER
+                 CHECK(reply_to_id > 0 AND reply_to_id < id);",
+            )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         SCHEMA_VERSION => {}
@@ -282,7 +292,7 @@ fn valid_write_origin(configured: &str, request: &Request) -> bool {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let file = config::load(cli.config.as_deref())?;
+    let mut file = config::load(cli.config.as_deref())?;
     let listen = cli
         .listen
         .or(file.server.listen)
@@ -298,33 +308,25 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_new(
-                cli.log.or(file.server.log).as_deref().unwrap_or("info"),
+                cli.log
+                    .or(file.server.log.take())
+                    .as_deref()
+                    .unwrap_or("info"),
             )
             .context("invalid log filter")?,
         )
         .init();
     let database = cli
         .database
-        .or(file.server.database)
+        .or(file.server.database.take())
         .or_else(|| std::env::var_os("REPOST_DEFAULT_DATABASE").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("repost.db"));
-    let configured = payroof::assets(
-        &std::env::var("REPOST_ASSETS")
-            .ok()
-            .unwrap_or(serde_json::to_string(&file.assets)?),
-    )?;
-    let withdrawal_policies = withdrawals::policies(
-        &std::env::var("REPOST_WITHDRAWALS")
-            .ok()
-            .unwrap_or(serde_json::to_string(&file.withdrawals)?),
-        &configured,
-    )?;
     if let Some(command) = cli.command {
         return checkout::settlement(&open_database(&database)?, command);
     }
     let public_origin = cli
         .origin
-        .or(file.server.origin)
+        .or(file.server.origin.take())
         .unwrap_or_else(|| format!("http://localhost:{}", listen.port()));
     let url = url::Url::parse(&public_origin).context("invalid REPOST_ORIGIN")?;
     let origin = url.origin().ascii_serialization();
@@ -342,34 +344,13 @@ async fn main() -> anyhow::Result<()> {
         secure || loopback(&url),
         "public origins require HTTPS; terminate TLS at your reverse proxy"
     );
-    let credentials = [
-        std::env::var("PAYROOF_PROJECT")
-            .ok()
-            .or(file.payroof.project),
-        std::env::var("PAYROOF_TOKEN").ok().or(file.payroof.token),
-        std::env::var("PAYROOF_WEBHOOK_SECRET")
-            .ok()
-            .or(file.payroof.webhook_secret),
-    ];
-    let payroof = match credentials {
-        [Some(project), Some(bearer), Some(secret)] => {
-            let base = cli.payroof_url.or(file.payroof.url);
-            Some(Payroof::new(
-                base.as_deref().unwrap_or("https://api.payroof.top"),
-                project,
-                bearer,
-                &secret,
-            )?)
-        }
-        [None, None, None] if configured.is_empty() => None,
-        _ => bail!("Configure PAYROOF_PROJECT, PAYROOF_TOKEN and PAYROOF_WEBHOOK_SECRET together"),
-    };
+    let payments = file.payments(&url, cli.blockchain_enabled, cli.payroof_url)?;
     let (branding, css, logo) = file.site.load_branding()?;
     let app = App {
         db: Arc::new(Mutex::new(open_database(&database)?)),
-        payroof,
-        assets: Arc::new(configured),
-        withdrawal_policies: Arc::new(withdrawal_policies),
+        payroof: payments.payroof,
+        assets: Arc::new(payments.assets),
+        withdrawal_policies: Arc::new(payments.withdrawals),
         site: Arc::new(InstanceStyle {
             branding,
             css,

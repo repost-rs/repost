@@ -294,16 +294,69 @@ fn user_id(db: &Connection, handle: &str) -> Result<i64> {
 }
 
 fn link_for(db: &Connection, post_id: i64, owner_id: i64) -> Result<String> {
-    db.execute(
-        "INSERT INTO links (slug, post_id, owner_id) VALUES (?1, ?2, ?3)
-         ON CONFLICT(post_id, owner_id) DO NOTHING",
-        params![token(), post_id, owner_id],
-    )?;
-    Ok(db.query_row(
-        "SELECT slug FROM links WHERE post_id = ?1 AND owner_id = ?2",
-        params![post_id, owner_id],
-        |row| row.get(0),
-    )?)
+    link_with(db, post_id, owner_id, new_slug)
+}
+
+const SLUG_LEN: usize = 20;
+const SLUG_ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const SLUG_RANDOM_LIMIT: usize = 256 / SLUG_ALPHABET.len() * SLUG_ALPHABET.len();
+
+fn new_slug() -> Result<String> {
+    let mut slug = String::with_capacity(SLUG_LEN);
+    while slug.len() < SLUG_LEN {
+        let mut random = [0_u8; 32];
+        getrandom::fill(&mut random).map_err(|error| {
+            tracing::error!(%error, "could not generate a post link");
+            Error::internal()
+        })?;
+        for byte in random {
+            let byte = usize::from(byte);
+            // Use a whole number of alphabet-sized buckets to avoid modulo bias.
+            if byte < SLUG_RANDOM_LIMIT {
+                slug.push(char::from(SLUG_ALPHABET[byte % SLUG_ALPHABET.len()]));
+                if slug.len() == SLUG_LEN {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(slug)
+}
+
+fn link_with(
+    db: &Connection,
+    post_id: i64,
+    owner_id: i64,
+    mut generate: impl FnMut() -> Result<String>,
+) -> Result<String> {
+    let existing = || {
+        db.query_row(
+            "SELECT slug FROM links WHERE post_id = ?1 AND owner_id = ?2",
+            params![post_id, owner_id],
+            |row| row.get(0),
+        )
+        .optional()
+    };
+    if let Some(slug) = existing()? {
+        return Ok(slug);
+    }
+    for _ in 0..8 {
+        let slug = generate()?;
+        if db.execute(
+            "INSERT INTO links (slug, post_id, owner_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT DO NOTHING",
+            params![slug, post_id, owner_id],
+        )? == 1
+        {
+            return Ok(slug);
+        }
+        // Another process may already have created this pair. Otherwise retry the slug.
+        if let Some(slug) = existing()? {
+            return Ok(slug);
+        }
+    }
+    tracing::error!("could not allocate a unique post link");
+    Err(Error::internal())
 }
 
 pub async fn feed(
@@ -390,11 +443,15 @@ pub async fn settings(
     if let Some(chains) = input.payment_chains.as_deref() {
         validate_chains(&app.assets, chains)?;
     }
+    let pricing_changed = input.payment_chains.is_some() || input.subscription_amounts.is_some();
     let chains = input.payment_chains.unwrap_or(current.payment_chains);
     let amounts = input
         .subscription_amounts
         .unwrap_or(current.subscription_amounts);
-    validate_choices(&app.assets, Some(&chains), &amounts)?;
+    // A paused or removed catalog must not block profile and discussion edits.
+    if pricing_changed {
+        validate_choices(&app.assets, Some(&chains), &amounts)?;
+    }
     if amounts.is_empty() {
         let has_subscriber_posts: bool = db.query_row(
             "SELECT EXISTS (SELECT 1 FROM posts WHERE author_id = ?1 AND subscribers_only)",
@@ -653,6 +710,42 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::sync::{Arc, Mutex};
 
+    #[test]
+    fn post_links_are_short_and_keep_existing_urls_on_collision() -> anyhow::Result<()> {
+        let db = Connection::open_in_memory()?;
+        crate::initialize(&db)?;
+        let legacy = "HsgQwhk-hCxKQJ8fAllfOgQOjOTtU52AqlEoD49YoaU";
+        let taken = "0123456789ABCDEFGHIJ";
+        let next = "0123456789abcdefghij";
+        db.execute_batch(
+            "INSERT INTO users (id, handle, password_hash) VALUES
+             (1, 'author', ''), (2, 'reader', ''), (3, 'sharer', '');
+             INSERT INTO posts (id, author_id, body, created_at) VALUES (1, 1, 'first', 0);",
+        )?;
+        db.execute(
+            "INSERT INTO links VALUES (?1, 1, 1), (?2, 1, 2)",
+            params![legacy, taken],
+        )?;
+        assert_eq!(link_target(&db, legacy).unwrap(), (1, 1, 1));
+        assert_eq!(
+            link_with(&db, 1, 1, || panic!("not needed")).unwrap(),
+            legacy
+        );
+        let mut candidates = [taken, next].into_iter();
+        assert_eq!(
+            link_with(&db, 1, 3, || Ok(candidates.next().unwrap().to_owned())).unwrap(),
+            next
+        );
+        assert_eq!(link_target(&db, taken).unwrap(), (1, 1, 2));
+        assert_eq!(link_target(&db, next).unwrap(), (1, 1, 3));
+        for _ in 0..64 {
+            let slug = new_slug().unwrap();
+            assert_eq!(slug.len(), SLUG_LEN);
+            assert!(slug.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn author_can_set_direct_prices_and_disable_post_chains_without_unlocking() {
         let db = Connection::open_in_memory().unwrap();
@@ -721,6 +814,26 @@ mod tests {
         let Json(preserved) = update_settings(json!({})).await.unwrap();
         assert_eq!(preserved.payment_chains, ["eip155:1"]);
         assert_eq!(preserved.subscription_amounts[0].amount, "250");
+        let app_without_catalog = App {
+            assets: Arc::default(),
+            ..app.clone()
+        };
+        let Json(edited) = settings(
+            State(app_without_catalog),
+            author.clone(),
+            Json(
+                from_value(json!({
+                    "bio": "new bio", "commission_bps": 1000, "comments_enabled": false,
+                    "payout_address": "0x1111111111111111111111111111111111111111"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(edited.bio, "new bio");
+        assert!(!edited.comments_enabled);
+        assert_eq!(edited.subscription_amounts[0].amount, "250");
         assert!(
             update_settings(
                 json!({"subscription_amounts": [{"asset":"eip155:1/slip44:60","amount":"0"}]})

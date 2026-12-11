@@ -40,7 +40,8 @@
 .comments-card .button { justify-self: start; }
 
 .comments-invitation,
-.comments-meta {
+.comments-meta,
+.comments-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -57,6 +58,12 @@
 
 .comments-card { min-inline-size: 0; }
 .comments-author { color: var(--accent); }
+.comments-context {
+  border-inline-start: 2px solid var(--line);
+  padding-inline-start: .65rem;
+  font-size: .9em;
+}
+.comments-excerpt { display: block; }
 .comments-body { white-space: pre-wrap; }
 .comments-error { color: var(--accent); }
 .comments-message:empty,

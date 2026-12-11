@@ -1,11 +1,11 @@
 # Repost
 
 Repost is a small, self-hosted publishing network. Every account can write,
-follow, repost, share, and comment on posts they can read. A paywall also
-protects the discussion. Posts and comments are plain text. Repost never
-fetches or hosts third-party files. The editor includes local drafts, a live preview, and
-image/video link insertion. Theme, accent, reading size, and feed spacing
-are saved on the current device. No frontend build is needed.
+follow, repost, share, and join discussions on posts they can read. A paywall
+also protects the discussion. Posts and comments are plain text. Repost never
+fetches or hosts third-party files. The editor includes local drafts, a reader
+preview, and image/video link insertion. Theme, accent, font, reading size,
+and feed spacing are saved on the current device. No frontend build is needed.
 
 ![Repost’s Discover feed with the editorial navigation, reading room, and a locked post](docs/repost.webp)
 
@@ -56,8 +56,8 @@ curl -fsS -X POST http://localhost:8080/api/register \
 ```
 
 The default database without `--database` is `./repost.db`.
-This version requires a fresh database; it does not migrate databases from
-previous releases. Keep your original database backed up.
+Back up your database before upgrading. Repost 0.3.0 automatically migrates
+the 0.2.0 schema (version 5); older schemas still require a fresh database.
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
@@ -108,6 +108,50 @@ subscription prices in Settings and one-time prices while composing; use
 to buyers. Disabling a network removes it from new checkout options without
 revoking prior purchases. Repost does not convert between tokens or set rates.
 
+Blockchain payments are enabled by default, but a plain `repost` start
+without Payroof credentials serves free publishing and does not start,
+contact, or configure payment services. Set `[blockchain] enabled = false`
+in TOML, `REPOST_BLOCKCHAIN_ENABLED=false`, or pass
+`--blockchain-enabled false` to disable checkout and Payroof confirmations,
+even when credentials are present. Do not disable confirmations while
+payments are in flight.
+
+### Test locally with Anvil
+
+Run the disposable paid development stack from the repository root with Docker,
+Docker Compose, Python and at least 10 GiB free for the build and images:
+
+```sh
+python3 scripts/smoke.py --serve
+```
+
+It starts real Payroof and Anvil (chain `31337`), configures a disposable
+watch-only project and signed webhook, and prints the Repost URL and Anvil RPC
+URL. Only loopback ports are exposed. It does not use your local database or
+production credentials. Anvil ETH is the default catalog when both the HTTP
+browser origin and the configured, credentialed Payroof API are on loopback
+and no catalog was set. `REPOST_ASSETS='[]'` (or top-level `assets = []` in
+TOML) opts out of that catalog without turning off webhooks.
+
+1. In Repost, register an author. Under **Settings → Payments**, select
+   **Anvil** and enter the printed test payout address. Publish a post priced at
+   **0.001 ETH** on Anvil.
+2. In a separate browser profile or private window, register a buyer, open
+   the post and start checkout. Send the exact quote to the checkout address.
+   With Foundry's `cast`, use the values printed by the script and shown at checkout:
+
+   ```sh
+   cast send --rpc-url "$ANVIL_RPC" --unlocked --from "$TEST_SENDER" \
+     "$CHECKOUT_ADDRESS" --value 0.001ether
+   cast rpc --rpc-url "$ANVIL_RPC" evm_mine
+   ```
+
+3. Wait for Payroof to deliver the confirmation, then check that the buyer
+   can read the post. Stop the stack with Enter or Ctrl-C to discard its data.
+   Never use an Anvil account or its keys with real funds.
+
+### Configure real payments
+
 1. Open a Payroof project and register a `confirmed` webhook for
    `https://your-repost.example/api/payroof`. Follow the
    [Payroof API guide](https://payroof.top/llms.txt) or
@@ -131,7 +175,8 @@ revoking prior purchases. Repost does not convert between tokens or set rates.
 
    Use the exact asset IDs reported by Payroof; it must watch the networks and
    ERC-20 contracts you offer. Repost accepts EVM networks from this catalog,
-   including Ethereum, Base, Polygon, Arbitrum, BNB Smart Chain, and Anvil.
+   including Ethereum, Base, Polygon, Arbitrum, and BNB Smart Chain. Public
+   instances never receive the default Anvil catalog or any test credentials.
    Already-issued quotes keep their original amounts and destinations. The
    quote window is one hour. A correctly funded
    late payment can still be honored. Use a single transfer per order;
@@ -139,9 +184,11 @@ revoking prior purchases. Repost does not convert between tokens or set rates.
 
 ### Discussions
 
+Signed-in readers can reply directly to a comment without leaving the post.
 Post authors can remove any comment on their posts or close comments on one
-post or all their posts. Closing a discussion leaves existing comments
-visible to readers with access. Commenters can remove their own comments.
+post or all their posts. Closing a discussion leaves existing comments and
+replies visible to readers with access. Commenters can remove their own
+comments; replies from other readers are not deleted with the parent.
 The server limits repeated submissions and applies an account-wide rate
 limit that is not reset by deleting comments. Set both limits in
 `[moderation]` in the TOML file.
@@ -149,10 +196,14 @@ limit that is not reset by deleting comments. Set both limits in
 ### Referrals and withdrawals
 
 Sharing or reposting creates a stable opaque `/<slug>` URL associated with
-the sharer and post. The browser's first recorded exposure wins, including
-an earlier direct view with no referrer. Post unlocks are attributed per
-post; a new subscription uses the first exposure to that author. Guest
-attribution carries over when signing in on the same browser. Authors set
+the sharer and post. New post and referral IDs use 20 case-sensitive letters
+and digits, so the whole ID can be selected with a double-click. The ID space
+has `62^20` possibilities; SQLite enforces uniqueness and Repost retries
+collisions. Existing links keep working unchanged. The browser's first
+recorded exposure wins, including an earlier direct view with no referrer.
+Post unlocks are attributed per post; a new subscription uses the first
+exposure to that author. Guest attribution carries over when signing in on
+the same browser. Authors set
 the mandatory referral share (1–50%, default 10%). Self referrals do not
 count and renewal payments do not earn a second subscription commission.
 
@@ -198,8 +249,9 @@ requirements before accepting real payments.
 
 ```sh
 cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
-node --test scripts/media.test.cjs
+node --test scripts/*.test.cjs
 python3 scripts/smoke.py
 ```
 

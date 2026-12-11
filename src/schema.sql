@@ -32,7 +32,9 @@ CREATE TABLE post_comments (
     post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     body TEXT NOT NULL CHECK(length(body) BETWEEN 1 AND 1000 AND instr(body, char(0)) = 0),
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    -- Retain the target ID, not its content, if its comment is hard-deleted.
+    reply_to_id INTEGER CHECK(reply_to_id > 0 AND reply_to_id < id)
 );
 CREATE INDEX post_comments_post ON post_comments(post_id, id DESC);
 CREATE INDEX post_comments_user ON post_comments(user_id);

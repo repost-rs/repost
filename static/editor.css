@@ -1,27 +1,38 @@
 .editor {
   display: grid;
-  gap: 14px;
+  gap: 1rem;
   min-width: 0;
 }
 
 .editor-writing, .editor-preview {
   min-width: 0;
-  padding: 14px;
+  padding: clamp(1rem, 3vw, 1.5rem);
   border: 1px solid var(--line);
-  border-radius: 11px;
+  border-radius: 8px;
   background: var(--surface);
 }
 
 .editor .compose-body {
-  min-height: 180px;
-  padding: 12px;
-  line-height: 1.6;
+  min-block-size: clamp(14rem, 35vh, 23rem);
+  padding: .85rem;
+  font: 400 1.08rem/1.65 var(--serif);
 }
 
-.editor .field > label {
-  font-size: .87rem;
-  font-weight: 650;
+.editor-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
 }
+
+.editor-head h2 {
+  margin: 0;
+  font: 500 clamp(1.45rem, 4vw, 1.85rem)/1.1 var(--serif);
+  letter-spacing: -.03em;
+}
+
+.editor-help { margin: .35rem 0 .85rem; }
 
 .editor-footer {
   display: flex;
@@ -52,9 +63,7 @@
 }
 
 .editor-tools {
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
+  margin-block: .75rem;
 }
 
 .editor .button {
@@ -70,14 +79,15 @@
 .editor-media-panel {
   display: grid;
   gap: 8px;
-  margin-top: 10px;
+  margin-block: .75rem;
   padding: 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--wash);
 }
 
-.editor-media-panel[hidden], .editor-preview-media[hidden] {
+.editor-media-panel[hidden], .editor-preview-media[hidden], .editor-preview[hidden],
+.post-price-area[hidden] {
   display: none;
 }
 
@@ -96,22 +106,8 @@
 }
 
 .editor-preview {
-  border-top: 2px solid var(--accent);
-}
-
-.editor-preview-head {
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--line);
-}
-
-.editor-preview-head p {
-  margin: 0 0 3px;
-}
-
-.editor-preview-head h2 {
-  margin: 0;
-  font: 500 1.45rem/1.1 var(--serif);
-  letter-spacing: -.035em;
+  border-block-start: 2px solid var(--accent);
+  overflow-wrap: anywhere;
 }
 
 .editor-preview-empty {
@@ -124,13 +120,42 @@
   margin-top: 10px;
 }
 
+.editor-preview-content {
+  border-block-start: 1px solid var(--line);
+}
+
+.editor-preview-content .post-text {
+  font: 400 1.12rem/1.7 var(--serif);
+}
+
 .editor-preview-content > :last-child {
   margin-bottom: 0;
 }
 
-@media (min-width: 1180px) {
-  .editor {
-    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+.publish-options, .publish-audience {
+  display: grid;
+  gap: .6rem;
+  min-inline-size: 0;
+}
+
+.publish-options > .toggle-field {
+  padding: .7rem;
+  border-radius: 6px;
+  background: var(--wash);
+}
+
+.post-price-area { margin-block-start: 1rem; }
+.compose-form > .actions { justify-content: flex-end; }
+
+@media (min-width: 56rem) {
+  .editor-with-preview {
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
     align-items: start;
+  }
+  .editor-back-to-draft { display: none; }
+  .publish-options {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
+    gap: 1rem;
   }
 }

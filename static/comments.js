@@ -47,20 +47,25 @@
     const deleted = new Set();
     const closed = element("p", "muted", "This discussion is closed to new comments.");
     let composer;
+    let beginReply;
+    let updateComposer;
+    let accepting = acceptingComments;
     let nextBefore = null;
     let loading = false;
     let loaded = false;
 
     function setAccepting(value) {
+      accepting = value;
       closed.hidden = value;
       if (composer) composer.hidden = !value;
+      for (const action of list.querySelectorAll(".comments-reply")) action.hidden = !value;
     }
 
     function showEmptyIfNeeded() {
       if (loaded && visible.size === 0 && nextBefore === null) status.textContent = "No comments yet.";
     }
 
-    function insert({ id, author, body, created_at, can_delete }) {
+    function insert({ id, author, body, created_at, can_delete, reply_to }) {
       if (visible.has(id) || deleted.has(id)) return;
       const row = element("li", "comments-card");
       row.dataset.commentId = id;
@@ -76,7 +81,27 @@
         time.dateTime = date.toISOString();
         meta.append(time);
       }
-      row.append(meta, element("p", "comments-body", body));
+      row.append(meta);
+      if (reply_to) {
+        const context = element("p", "comments-context muted");
+        context.dataset.replyTo = reply_to.id;
+        if (reply_to.author && !deleted.has(reply_to.id)) {
+          context.textContent = `In reply to @${reply_to.author}`;
+          if (reply_to.excerpt) context.append(element("q", "comments-excerpt", reply_to.excerpt));
+        } else {
+          context.textContent = "In reply to a deleted comment";
+        }
+        row.append(context);
+      }
+      row.append(element("p", "comments-body", body));
+      const actions = element("div", "comments-actions");
+      if (me) {
+        const reply = button("Reply", () => beginReply(id, author), "button quiet comments-reply");
+        reply.setAttribute("aria-label", `Reply to comment by @${author}`);
+        reply.hidden = !accepting;
+        actions.append(reply);
+      }
+      if (me || can_delete) row.append(actions);
       if (can_delete) {
         const error = alert();
         const remove = button("Delete", async () => {
@@ -92,6 +117,10 @@
             // A GET already in flight may still return this comment.
             deleted.add(id);
             visible.delete(id);
+            for (const context of list.querySelectorAll(`[data-reply-to="${id}"]`)) {
+              context.textContent = "In reply to a deleted comment";
+            }
+            updateComposer?.();
             const focusTarget = row.nextElementSibling || row.previousElementSibling || title;
             const hadFocus = row.contains(document.activeElement);
             row.remove();
@@ -110,7 +139,8 @@
           }
         }, "button quiet");
         remove.setAttribute("aria-label", `Delete comment by @${author}`);
-        row.append(remove, error);
+        actions.append(remove);
+        row.append(error);
       }
 
       // Insert without rebuilding existing rows (the user may be focused on one).
@@ -169,6 +199,7 @@
       composer = form;
       form.noValidate = true;
       const field = element("label", "field");
+      const label = element("span", "", "Write a comment");
       const input = element("textarea");
       input.name = "body";
       input.rows = 3;
@@ -181,9 +212,37 @@
       input.setAttribute("aria-describedby", `${limit.id} ${error.id}`);
       const submit = button("Post comment", null, "button primary");
       submit.type = "submit";
-      field.append(element("span", "", "Write a comment"), input);
-      form.append(field, limit, error, submit);
+      const cancel = button("Cancel reply", () => {
+        if (posting) return;
+        setReply(null);
+        input.focus();
+      }, "button quiet");
+      const actions = element("div", "comments-actions");
+      actions.append(submit, cancel);
+      field.append(label, input);
+      form.append(field, limit, error, actions);
+      let replyTo = null;
       let posting = false;
+      updateComposer = () => {
+        const unavailable = replyTo && deleted.has(replyTo.id);
+        label.textContent = unavailable ? "Reply to a deleted comment" : replyTo
+          ? `Write a reply to @${replyTo.author}` : "Write a comment";
+        submit.textContent = posting ? "Posting…" : replyTo ? "Post reply" : "Post comment";
+        submit.disabled = Boolean(unavailable) && !posting;
+        cancel.hidden = replyTo === null;
+      };
+      function setReply(target) {
+        replyTo = target;
+        input.removeAttribute("aria-invalid");
+        error.textContent = "";
+        updateComposer();
+      }
+      beginReply = (id, author) => {
+        if (!accepting || posting || deleted.has(id)) return;
+        setReply({ id, author });
+        input.focus();
+      };
+      updateComposer();
       function updateCount() {
         limit.textContent = `${input.value.length.toLocaleString()} / 1,000 characters`;
       }
@@ -194,7 +253,7 @@
       });
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
-        if (posting || !section.isConnected) return;
+        if (posting || !accepting || submit.disabled || !section.isConnected) return;
         const body = input.value.trim();
         if (!body || input.value.length > maxLength) {
           error.textContent = body ? "Write no more than 1,000 characters." : "Write a comment before posting.";
@@ -207,16 +266,20 @@
         input.removeAttribute("aria-invalid");
         input.readOnly = true;
         submit.setAttribute("aria-disabled", "true");
-        submit.textContent = "Posting…";
+        cancel.setAttribute("aria-disabled", "true");
+        updateComposer();
+        const payload = replyTo ? { body, reply_to_id: replyTo.id } : { body };
         try {
-          const comment = await api(endpoint, "POST", { body });
+          const comment = await api(endpoint, "POST", payload);
           if (!section.isConnected) return;
-          insert(comment);
+          const row = insert(comment);
           if (loaded && !loading) status.textContent = "";
           input.value = "";
           updateCount();
-          if (document.activeElement === submit) input.focus();
-          notify("Comment posted.");
+          if (replyTo && form.contains(document.activeElement) && row) row.focus();
+          else if (document.activeElement === submit || document.activeElement === cancel) input.focus();
+          notify(replyTo ? "Reply posted." : "Comment posted.");
+          setReply(null);
         } catch (failure) {
           if (!section.isConnected) return;
           error.textContent = failure?.message || "Couldn’t post your comment. Try again.";
@@ -225,7 +288,8 @@
           if (section.isConnected) {
             input.readOnly = false;
             submit.removeAttribute("aria-disabled");
-            submit.textContent = "Post comment";
+            cancel.removeAttribute("aria-disabled");
+            updateComposer();
           }
         }
       });

@@ -127,8 +127,6 @@ img.embed { max-height: 520px; object-fit: contain; }
 .back { margin: 11px 9px 0; }
 .form { display: grid; gap: 14px; }
 .page-form { padding: 0 18px 24px; }
-.settings-section { display: grid; gap: 14px; min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
-.settings-section h2 { margin: 0; font: 500 1.42rem/1.2 var(--serif); letter-spacing: -.03em; }
 .toggle-field { display: flex; align-items: baseline; gap: 10px; font-size: .87rem; cursor: pointer; }
 .toggle-copy { display: grid; gap: 2px; }
 .toggle-field input, .checkout-option input { accent-color: var(--accent-fill); }

@@ -19,12 +19,14 @@ jobs:
       - name: Install stable Rust
         run: |
           rustup update stable --no-self-update
-          rustup component add --toolchain stable rustfmt
+          rustup component add --toolchain stable rustfmt clippy
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
       - name: Check browser code
         run: |
           for script in static/*.js; do node --check "$script" || exit 1; done
-          node --test scripts/media.test.cjs
+          node --test scripts/*.test.cjs
+      - name: Lint
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo +stable test --locked --all-targets

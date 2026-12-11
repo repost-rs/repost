@@ -35,15 +35,25 @@ comments_per_minute = 10
 # Reject repeated text on the same post within this many seconds (0 disables).
 duplicate_comments_seconds = 60
 
+[blockchain]
+# By default, payments are available once Payroof is configured. Plain startup
+# without credentials is free-only. Set false to turn off checkout and webhooks
+# even with credentials present (--blockchain-enabled / REPOST_BLOCKCHAIN_ENABLED).
+enabled = true
+
 [payroof]
-# Free publishing works without Payroof. Configure project, token and
-# webhook_secret together to accept payments.
-url = "https://api.payroof.top"
+# Set project, token and webhook_secret together to accept payments.
+# The default URL is https://api.payroof.top. Use scripts/smoke.py --serve for
+# local Anvil payments with disposable Payroof credentials and data.
+# url = "https://api.payroof.top"
 # project = "my-project"
 # token = "prf_REPLACE_ME"                  # Prefer PAYROOF_TOKEN in production.
 # webhook_secret = "whsec_REPLACE_ME"       # Prefer PAYROOF_WEBHOOK_SECRET.
 
-# Uncomment one or more entries to list supported network/token pairs.
+# Configure supported network/token pairs. If omitted, a loopback HTTP site
+# with an explicitly configured, credentialed loopback Payroof gets Anvil ETH
+# by default. Other instances must specify a catalog. Use REPOST_ASSETS='[]'
+# to explicitly offer no assets without disabling existing webhooks.
 # Authors choose networks and set token amounts for their own content.
 # [[assets]]
 # id = "eip155:8453/slip44:60"

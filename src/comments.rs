@@ -3,7 +3,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
-use rusqlite::{Row, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -11,6 +11,7 @@ use crate::{App, Error, Result, identity, now, social::comment_target};
 
 const PAGE_SIZE: usize = 20;
 const MAX_BODY: usize = 1_000;
+const REPLY_EXCERPT: usize = 120;
 const WRITE_WINDOW: i64 = 60;
 
 #[derive(Debug, Serialize)]
@@ -20,6 +21,32 @@ pub struct Comment {
     body: String,
     created_at: i64,
     can_delete: bool,
+    reply_to: Option<ReplyContext>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReplyContext {
+    id: i64,
+    author: Option<String>,
+    excerpt: Option<String>,
+}
+
+impl ReplyContext {
+    fn new(id: i64, author: Option<String>, body: Option<String>) -> Self {
+        let excerpt = body.map(|body| {
+            let mut chars = body.trim().chars();
+            let mut excerpt = chars.by_ref().take(REPLY_EXCERPT).collect::<String>();
+            if chars.next().is_some() {
+                excerpt.push('…');
+            }
+            excerpt
+        });
+        Self {
+            id,
+            author,
+            excerpt,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -37,6 +64,7 @@ pub struct Page {
 #[derive(Deserialize)]
 pub struct NewComment {
     body: String,
+    reply_to_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -51,12 +79,17 @@ pub struct CommentSettings {
 }
 
 fn comment_row(row: &Row<'_>) -> rusqlite::Result<Comment> {
+    let reply_to = match row.get(5)? {
+        Some(id) => Some(ReplyContext::new(id, row.get(6)?, row.get(7)?)),
+        None => None,
+    };
     Ok(Comment {
         id: row.get(0)?,
         author: row.get(1)?,
         body: row.get(2)?,
         created_at: row.get(3)?,
         can_delete: row.get(4)?,
+        reply_to,
     })
 }
 
@@ -74,12 +107,16 @@ pub async fn list(
         return Err(Error::not_found());
     }
 
-    // The upper bound makes even later pages an indexed range scan.
+    // Replies share the same bounded, newest-first stream. Join each parent
+    // by ID so the context is present even when the parent is on an older page.
     let upper = page.before.map_or(i64::MAX, |id| id.saturating_sub(1));
     let mut comments = {
         let mut stmt = tx.prepare_cached(
-            "SELECT c.id, u.handle, c.body, c.created_at, COALESCE(?3 IN (c.user_id, ?4), 0)
+            "SELECT c.id, u.handle, c.body, c.created_at, COALESCE(?3 IN (c.user_id, ?4), 0),
+                    c.reply_to_id, parent_author.handle, parent.body
              FROM post_comments c JOIN users u ON u.id = c.user_id
+             LEFT JOIN post_comments parent ON parent.id = c.reply_to_id AND parent.post_id = c.post_id
+             LEFT JOIN users parent_author ON parent_author.id = parent.user_id
              WHERE c.post_id = ?1 AND c.id <= ?2 ORDER BY c.id DESC LIMIT ?5",
         )?;
         stmt.query_map(
@@ -129,6 +166,26 @@ pub async fn create(
         return Err(Error::bad("Comments cannot contain null characters."));
     }
 
+    let reply_to = if let Some(id) = input.reply_to_id {
+        // Check the target inside the write transaction. The post must match
+        // even when the reply is posted through a different share link.
+        let (author, body) = tx
+            .query_row(
+                "SELECT u.handle, c.body FROM post_comments c JOIN users u ON u.id = c.user_id
+                 WHERE c.post_id = ?1 AND c.id = ?2",
+                params![post, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(Error(
+                StatusCode::NOT_FOUND,
+                "The comment you’re replying to is no longer available.",
+            ))?;
+        Some(ReplyContext::new(id, Some(author), Some(body)))
+    } else {
+        None
+    };
+
     let created_at = now();
     let cutoff = created_at - WRITE_WINDOW;
     let recent: i64 = tx.query_row(
@@ -171,14 +228,22 @@ pub async fn create(
          VALUES (?1, ?2, ?3, ?4)",
         params![viewer, post, &digest[..], created_at],
     )?;
-    let comment = tx.query_row(
-        "INSERT INTO post_comments (post_id, user_id, body, created_at) VALUES (?1, ?2, ?3, ?4)
-         RETURNING id, (SELECT handle FROM users WHERE id = ?2), body, created_at, 1",
-        params![post, viewer, input.body, created_at],
-        comment_row,
+    let (id, author) = tx.query_row(
+        "INSERT INTO post_comments (post_id, user_id, body, created_at, reply_to_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         RETURNING id, (SELECT handle FROM users WHERE id = ?2)",
+        params![post, viewer, input.body, created_at, input.reply_to_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     tx.commit()?;
-    Ok(Json(comment))
+    Ok(Json(Comment {
+        id,
+        author,
+        body: input.body,
+        created_at,
+        can_delete: true,
+        reply_to,
+    }))
 }
 
 pub async fn settings(
@@ -353,6 +418,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn schema_v5_preserves_comments_and_write_history() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            "ALTER TABLE post_comments DROP COLUMN reply_to_id;
+             PRAGMA user_version = 5;
+             INSERT INTO users (id, handle, password_hash) VALUES (1, 'owner', '');
+             INSERT INTO posts (id, author_id, body, created_at) VALUES (1, 1, 'post', 0);
+             INSERT INTO post_comments (id, post_id, user_id, body, created_at)
+             VALUES (5, 1, 1, 'original', 0), (6, 1, 1, 'deleted', 0);
+             DELETE FROM post_comments WHERE id = 6;
+             INSERT INTO post_comment_writes (user_id, post_id, body_digest, created_at)
+             VALUES (1, 1, X'00', 0);",
+        )
+        .unwrap();
+
+        crate::initialize(&db).unwrap();
+        crate::initialize(&db).unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        let original: (String, Option<i64>) = db
+            .query_row(
+                "SELECT body, reply_to_id FROM post_comments WHERE id = 5",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(original, ("original".into(), None));
+        let writes: i64 = db
+            .query_row("SELECT COUNT(*) FROM post_comment_writes", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(writes, 1);
+        let reply_id: i64 = db
+            .query_row(
+                "INSERT INTO post_comments (post_id, user_id, body, created_at, reply_to_id)
+                 VALUES (1, 1, 'reply', 1, 5) RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reply_id, 7);
+    }
+
     #[tokio::test]
     async fn aliases_share_entitlement_and_comment_moderation() {
         let app = TestApp::new();
@@ -469,6 +582,17 @@ mod tests {
         assert_eq!(page["comments"][0]["id"], original["id"]);
         assert_eq!(page["accepting_comments"], false);
         assert_eq!(post("too late").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            app.request_json(
+                Method::POST,
+                "free/comments",
+                Some(2),
+                Some(json!({ "body": "reply", "reply_to_id": original["id"] })),
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
 
         app.db
             .lock()
@@ -505,6 +629,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replies_require_entitlement_and_keep_only_a_marker_for_a_deleted_parent() {
+        let app = TestApp::new();
+        let (status, parent) = app
+            .request(
+                Method::POST,
+                "paid/comments",
+                Some(1),
+                Some("private parent"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(parent["reply_to"].is_null());
+        let reply = |slug, viewer, body, id: Value| {
+            app.request_json(
+                Method::POST,
+                slug,
+                viewer,
+                Some(json!({ "body": body, "reply_to_id": id })),
+            )
+        };
+        let id = parent["id"].clone();
+        assert_eq!(
+            reply("share/comments", None, "reply", id.clone()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            reply("share/comments", Some(2), "reply", id.clone())
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let wrong_post = reply("free/comments", Some(2), "reply", id.clone()).await;
+        assert_eq!(wrong_post.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            wrong_post,
+            reply("free/comments", Some(2), "reply", json!(999)).await
+        );
+        app.db
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO purchases (user_id, post_id) VALUES (2, 1)", [])
+            .unwrap();
+        let (status, child) = reply("share/comments", Some(2), "reply", id.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            child["reply_to"],
+            json!({"id": id, "author": "owner", "excerpt": "private parent"})
+        );
+        let (status, grandchild) =
+            reply("paid/comments", Some(1), "nested", child["id"].clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let parent_path = format!("paid/comments/{id}");
+        assert_eq!(
+            app.request(Method::DELETE, &parent_path, Some(1), None)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            reply("share/comments", Some(2), "reply to deleted", id.clone())
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let page = app
+            .request(Method::GET, "paid/comments", Some(2), None)
+            .await
+            .1;
+        let comments = page["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), 2);
+        assert_eq!(comments[0]["id"], grandchild["id"]);
+        assert_eq!(comments[0]["reply_to"], grandchild["reply_to"]);
+        assert_eq!(comments[1]["id"], child["id"]);
+        assert_eq!(
+            comments[1]["reply_to"],
+            json!({"id": id, "author": null, "excerpt": null})
+        );
+        assert!(!page.to_string().contains("private parent"));
+        assert_eq!(
+            app.request(Method::GET, "share/comments", Some(3), None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
     async fn pagination_is_bounded_and_ignores_newer_comments() {
         let app = TestApp::new();
         app.db
@@ -524,9 +735,25 @@ mod tests {
         assert_eq!(comments[0]["can_delete"], false);
         assert_eq!(comments[PAGE_SIZE - 1]["id"], first["next_before"]);
         let response = app
-            .request(Method::POST, "free/comments", Some(1), Some("newer"))
+            .request_json(
+                Method::POST,
+                "free/comments",
+                Some(1),
+                Some(json!({ "body": "newer reply", "reply_to_id": 1 })),
+            )
             .await;
         assert_eq!(response.0, StatusCode::OK);
+        let fresh = app
+            .request(Method::GET, "free/comments", None, None)
+            .await
+            .1;
+        let comments = fresh["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), PAGE_SIZE);
+        assert_eq!(
+            comments[0]["reply_to"],
+            json!({ "id": 1, "author": "reader", "excerpt": "body" })
+        );
+        assert!(comments.iter().all(|comment| comment["id"] != 1));
         let cursor = format!("free/comments?before={}", first["next_before"]);
         let (status, older) = app.request(Method::GET, &cursor, Some(3), None).await;
         assert_eq!(status, StatusCode::OK);
@@ -555,13 +782,23 @@ mod tests {
         );
         let (status, duplicate) = post("free/comments", 1, "duplicate message").await;
         assert_eq!(status, StatusCode::OK);
+        let (status, parent) = post("free/comments", 2, "target").await;
+        assert_eq!(status, StatusCode::OK);
+        let reply = |body| {
+            app.request_json(
+                Method::POST,
+                "free/comments",
+                Some(1),
+                Some(json!({ "body": body, "reply_to_id": parent["id"] })),
+            )
+        };
         let uri = format!("free/comments/{}", duplicate["id"]);
         assert_eq!(
             app.request(Method::DELETE, &uri, Some(1), None).await.0,
             StatusCode::NO_CONTENT
         );
         assert_eq!(
-            post("free/comments", 1, " duplicate \n message ").await.0,
+            reply(" duplicate \n message ").await.0,
             StatusCode::CONFLICT
         );
         for index in 1..crate::config::Moderation::default().comments_per_minute {
@@ -582,6 +819,10 @@ mod tests {
         }
         assert_eq!(
             post("paid/comments", 1, "on another post").await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            reply("an actual reply").await.0,
             StatusCode::TOO_MANY_REQUESTS
         );
         assert_eq!(

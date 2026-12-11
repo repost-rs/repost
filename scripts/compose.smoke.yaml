@@ -30,8 +30,9 @@ services:
       PAYROOF_PROJECT: repost-smoke
       PAYROOF_TOKEN: ${SMOKE_PAYROOF_TOKEN}
       PAYROOF_WEBHOOK_SECRET: ${SMOKE_WEBHOOK_SECRET}
-      REPOST_ASSETS: ${SMOKE_ASSETS}
-      REPOST_WITHDRAWALS: ${SMOKE_WITHDRAWALS:-[]}
+      # Optional in interactive mode; Repost then offers its default Anvil ETH.
+      REPOST_ASSETS:
+      REPOST_WITHDRAWALS:
 
 volumes:
   payroof-data:
